@@ -1,0 +1,31 @@
+.DS_Store
+__pycache__/
+*.py[cod]
+.venv/
+.env
+.env.*
+*.pem
+*.key
+*.eml
+*.emlx
+*.msg
+*.sqlite*
+*.db
+*.mdb
+*.fdb
+*.zip
+*.rar
+*.7z
+*.pdf
+*.xlsx
+*.xls
+*.csv
+*.png
+*.jpg
+*.jpeg
+Скриншоты интерфейса/
+Документы/
+Резервные копии/
+ожидающие-и-резервные-копии/
+.app.lock
+.bonit-storage
