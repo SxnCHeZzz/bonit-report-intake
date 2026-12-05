@@ -29,7 +29,7 @@ def list_folders(profile, secret):
             for raw, parts, selectable in imap.folder_entries(response)]
 
 
-def synchronize(profile, secret, data, storage, lock, stop):
+def synchronize(profile, secret, data, storage, lock, stop, **registry):
     account = f"{profile['host']}:{profile['port']}:{profile['login'].lower()}"
     key = hashlib.sha256(account.encode()).hexdigest()[:20]
     imported = 0
@@ -43,7 +43,7 @@ def synchronize(profile, secret, data, storage, lock, stop):
             if stop.is_set():
                 break
             try:
-                imported += sync_folder(client, folder, key, profile, data, storage, lock, stop, issues)
+                imported += sync_folder(client, folder, key, profile, data, storage, lock, stop, issues, **registry)
             except (OSError, ValueError, RuntimeError, imaplib.IMAP4.error) as error:
                 issues.append(f'{label} — {error}')
                 if isinstance(error, imaplib.IMAP4.abort):
@@ -51,10 +51,10 @@ def synchronize(profile, secret, data, storage, lock, stop):
     return imported, issues
 
 
-def sync_folder(client, folder, key, profile, data, storage, lock, stop, issues):
+def sync_folder(client, folder, key, profile, data, storage, lock, stop, issues, **registry):
     epoch = imap.select_epoch(client, folder)
     prefix = f'imap:{key}:{folder.hex()}'
-    with lock, closing(Register(data, storage)) as register, register.db:
+    with lock, closing(Register(data, storage, **registry)) as register, register.db:
         db = register.db
         cursor = db.execute('SELECT epoch, last_uid FROM web_mail_cursor WHERE folder=?', (prefix,)).fetchone()
         if cursor is None:
@@ -70,7 +70,7 @@ def sync_folder(client, folder, key, profile, data, storage, lock, stop, issues)
     if status != 'OK' or not answer or answer[0] is None:
         raise RuntimeError('Не удалось получить новые письма')
     discovered = sorted({int(uid) for uid in answer[0].split() if uid.isdigit() and int(uid) > last_uid})
-    with lock, closing(Register(data, storage)) as register, register.db:
+    with lock, closing(Register(data, storage, **registry)) as register, register.db:
         db = register.db
         db.executemany('INSERT OR IGNORE INTO web_mail_queue VALUES (?,?,?)',
                        ((prefix, epoch, uid) for uid in discovered))
@@ -94,7 +94,9 @@ def sync_folder(client, folder, key, profile, data, storage, lock, stop, issues)
         raw = imap.read_message(client, uid, int(size[1]), stop)
         if stop.is_set():
             break
-        with lock, closing(Register(data, storage)) as register:
+        with lock, closing(Register(data, storage, **registry)) as register:
+            if stop.is_set():
+                break
             origin = f'{prefix}:{epoch}:{uid}'
             try:
                 register.ingest(raw, origin, received=date[1].decode() if date else '', period=profile['period'])

@@ -1,0 +1,8 @@
+#!/bin/zsh
+cd -- "${0:A:h:h:h:h}" || exit
+for candidate in /opt/homebrew/bin/python3 /usr/local/bin/python3 /usr/bin/python3; do
+    if [[ -x "$candidate" ]] && "$candidate" -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then
+        exec "$candidate" -B -m bonit.launch
+    fi
+done
+/usr/bin/osascript -e 'display alert "Приём отчётности" message "Для запуска нужен Python 3.11 или новее."'

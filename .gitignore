@@ -29,6 +29,11 @@ __pycache__/
 ожидающие-и-резервные-копии/
 .app.lock
 .bonit-storage
+.bonit-db.lock
+.bonit-files.lock
+.bonit-registry/
+web-location.json
+server.json
 
 # Локальные данные, инструменты и материалы разработки
 /tests/

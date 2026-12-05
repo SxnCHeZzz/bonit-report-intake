@@ -265,7 +265,9 @@ async function settings(showMailFolders = false) {
   const config = await request('/api/settings');
   const slots = [...new Set([0, 5, 10, 15, 30, 60, Number(config.minutes)])].sort((a, b) => a - b);
   const form = formDialog('Настройки', `<h3>Хранилище</h3>
-    <div class="storage-field">${field('Путь к папке на сервере', 'storage', config.storage)}${button('Выбрать папку…', 'folder-open', 'secondary')}</div>
+    <div class="storage-field">${field('Папка документов', 'storage', config.storage)}${button('Выбрать папку…', 'folder-open', 'secondary', 'storage')}</div>
+    <div class="storage-field">${field('Папка базы данных', 'database', config.database_default ? '' : config.database)}${button('Выбрать папку базы…', 'folder-open', 'secondary', 'database')}</div>
+    <p class="hint">База и документы хранятся на одном диске. Если оставить папку базы пустой, приложение разместит её внутри папки документов.</p>
     <div id="storage-picker" class="storage-picker" aria-label="Выбор папки на сервере" hidden></div>
     ${config.storage_error ? `<p class="file-issue">${esc(config.storage_error)}</p>` : ''}
     <h3>Приём почты</h3>
@@ -284,6 +286,7 @@ async function settings(showMailFolders = false) {
     const response = await request('/api/settings', data);
     notice(response.storage_error || 'Настройки сохранены', Boolean(response.storage_error));
   });
+  form.elements.database.placeholder = 'В папке документов';
   const slider = form.querySelector('#mail-frequency');
   slider.addEventListener('input', () => {
     const minutes = slots[Number(slider.value)];
@@ -300,10 +303,11 @@ async function mailConnection() {
   formDialog('Подключение почты', `
     ${field('Адрес почты', 'login', config.login || (state.user?.includes('@') ? state.user : ''))}
     ${field('Пароль приложения для IMAP', 'password', '', 'password')}
-    <p class="hint">Пароль для входа в реестр задаётся отдельно. Введённый почтовый пароль действует до остановки сервера.</p>
+    <p class="hint">Подключение сохраняется в системном хранилище паролей до отключения почты.</p>
+    ${config.login ? button('Отключить почту', 'mail-disconnect', 'secondary') : ''}
     <div class="form-grid">${field('Сервер IMAP', 'host', config.host)}${field('Порт', 'port', config.port, 'number')}</div>`,
     (data) => request('/api/mail-connection', data), async (result) => {
-      notice('Почта подключена');
+      notice(result.mail_saved ? 'Почта подключена' : 'Почта подключена до остановки приложения. Системное хранилище паролей недоступно.', !result.mail_saved);
       await updateMailStatus();
       if (result.needs_folder) await settings(true);
     });
@@ -358,9 +362,10 @@ async function openMailFolders() {
 }
 
 let folderRequest = 0;
-async function openFolder(path) {
+async function openFolder(path, fieldName) {
   const picker = $('#storage-picker');
   if (!picker) return;
+  if (fieldName) picker.dataset.field = fieldName;
   const sequence = ++folderRequest;
   picker.hidden = false;
   picker.setAttribute('aria-busy', 'true');
@@ -388,7 +393,7 @@ function closeFolder() {
   const picker = $('#storage-picker');
   picker.hidden = true;
   picker.replaceChildren();
-  $('[data-action="folder-open"]').focus();
+  $(`[data-action="folder-open"][data-id="${picker.dataset.field}"]`).focus();
 }
 
 async function mutate(action, data, message) {
@@ -458,7 +463,7 @@ async function updateMailStatus(show = false) {
   const indicator = $('#mail-indicator');
   indicator.dataset.state = info.state;
   indicator.querySelector('span').textContent = { idle: state.catalog.admin ? 'Подключить почту' : 'Локальный реестр',
-    'choose-folder': state.catalog.admin ? 'Выбрать папку почты' : 'Почта подключена',
+    'choose-folder': 'Почта подключена',
     running: 'Проверяем почту', done: 'Почта проверена', error: 'Ошибка почты' }[info.state];
   indicator.title = [info.message, ...(info.issues || [])].join('\n');
   $('#check').disabled = info.state === 'running';
@@ -468,11 +473,23 @@ async function updateMailStatus(show = false) {
 }
 
 const actions = {
-  'folder-open': () => openFolder($('#dialog input[name=storage]').value.trim()),
+  'folder-open': (name) => {
+    const form = $('#dialog form');
+    openFolder(form.elements[name].value.trim() || form.elements.storage.value.trim(), name);
+  },
   'folder-nav': (path) => openFolder(path),
-  'folder-use': (path) => { $('#dialog input[name=storage]').value = path; closeFolder(); },
+  'folder-use': (path) => {
+    $('#dialog form').elements[$('#storage-picker').dataset.field].value = path;
+    closeFolder();
+  },
   'folder-close': closeFolder,
   'mail-folders': openMailFolders,
+  'mail-disconnect': async () => {
+    await request('/api/mail-disconnect', {});
+    dialog.close();
+    await updateMailStatus();
+    notice('Почта отключена');
+  },
   'mail-folders-close': () => {
     $('#mail-folder-picker').hidden = true;
     $('[data-action="mail-folders"]').focus();
@@ -527,10 +544,8 @@ $('#region-filter').addEventListener('change', renderQueue);
 $('#import').addEventListener('click', () => pick(true));
 $('#settings').addEventListener('click', () => settings().catch((error) => notice(error.message, true)));
 $('#mail-indicator').addEventListener('click', async () => {
-  try {
-    if (state.mailStatus === 'choose-folder') await settings(true);
-    else await mailConnection();
-  } catch (error) { notice(error.message, true); }
+  try { await mailConnection(); }
+  catch (error) { notice(error.message, true); }
 });
 $('#logout').addEventListener('click', async () => {
   try { await request('/api/logout', {}); location.reload(); }

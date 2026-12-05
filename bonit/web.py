@@ -6,6 +6,7 @@ import json
 import logging
 import re
 import ssl
+import sqlite3
 import tempfile
 import threading
 import time
@@ -21,9 +22,11 @@ from .message import web_link
 from .model import MAX_EMAIL, Register
 from .regions import REGIONS, region_label
 from .rules import KINDS
-from .settings import credential, default_data, process_lock, saved_storage
+from .settings import default_data, process_lock
 from .web_accounts import SessionStore, load_accounts, make_password_hash
+from .web_credentials import mail_password
 from .web_storage import folder_options
+from .web_registry import RegistryLocation, default_database
 
 STATIC = Path(__file__).with_name('web_static')
 ASSETS = {'/': ('index.html', 'text/html'), '/app.css': ('app.css', 'text/css'),
@@ -102,8 +105,8 @@ def detail(register, ident):
 
 
 class OperatorRegister(Register):
-    def __init__(self, data, storage, operator):
-        super().__init__(data, storage)
+    def __init__(self, data, storage, operator, **registry):
+        super().__init__(data, storage, **registry)
         self.operator = operator
 
     def audit(self, event, ident, payload):
@@ -113,9 +116,9 @@ class OperatorRegister(Register):
 class Workspace(ThreadingHTTPServer):
     def __init__(self, port, data, storage, *, bind='127.0.0.1', accounts=None, tls=None, hosts=()):
         self.data = data
-        self.storage = storage
         self.lock = threading.RLock()
         self.stop = threading.Event()
+        self.mail_cancel = threading.Event()
         self.wake = threading.Event()
         self.secret = ''
         self.mail_revision = 0
@@ -125,31 +128,46 @@ class Workspace(ThreadingHTTPServer):
         self.scheme = 'https' if tls else 'http'
         self.mail_status = {'state': 'idle', 'message': ''}
         self.worker = None
-        with closing(Register(data, storage)) as register:
-            register.db.executescript(SCHEMA)
-        super().__init__((bind, port), Handler)
-        self.hosts = {f'{host}:{self.server_port}' for host in (hosts or (bind, 'localhost'))}
-        if self.server_port == (443 if tls else 80):
-            self.hosts.update(hosts or (bind, 'localhost'))
-        if tls:
-            self.socket = tls.wrap_socket(self.socket, server_side=True, do_handshake_on_connect=False)
-        self.worker = threading.Thread(target=self.mail_loop, daemon=True)
-        self.worker.start()
+        self.registry = RegistryLocation(data, storage, SCHEMA)
+        try:
+            super().__init__((bind, port), Handler)
+            self.hosts = {f'{host}:{self.server_port}' for host in (hosts or (bind, 'localhost'))}
+            if self.server_port == (443 if tls else 80):
+                self.hosts.update(hosts or (bind, 'localhost'))
+            if tls:
+                self.socket = tls.wrap_socket(self.socket, server_side=True, do_handshake_on_connect=False)
+            self.worker = threading.Thread(target=self.mail_loop, daemon=True)
+            self.worker.start()
+        except (OSError, ValueError, RuntimeError):
+            self.registry.close()
+            raise
+
+    @property
+    def storage(self):
+        return self.registry.storage
 
     def register(self, operator=None):
-        instance = OperatorRegister(self.data, self.storage, operator) if operator else Register(self.data, self.storage)
+        options = {'database': self.registry.database, 'expected_identity': self.registry.identity}
+        instance = (OperatorRegister(self.data, self.storage, operator, **options)
+                    if operator else Register(self.data, self.storage, **options))
         return closing(instance)
 
     def mail_loop(self):
         while not self.stop.is_set():
             self.wake.clear()
-            with self.lock, self.register() as register:
-                profile = web_mail.profile_settings(register)
-                storage = self.storage
-                secret = self.secret
-                revision = self.mail_revision
+            try:
+                with self.lock, self.register() as register:
+                    profile = web_mail.profile_settings(register)
+                    storage = self.storage
+                    database = self.registry.database
+                    secret = self.secret
+                    revision = self.mail_revision
+            except (OSError, sqlite3.Error):
+                self.mail_status = {'state': 'error', 'message': 'База реестра недоступна. Проверьте подключение диска.'}
+                self.wake.wait(20)
+                continue
             if profile['login'] and not secret:
-                secret = saved_mail_secret(profile)
+                secret = self.saved_mail_secret(profile)
             ready = bool(profile['login'] and secret and profile['folder'])
             with self.lock:
                 if self.stop.is_set():
@@ -157,6 +175,7 @@ class Workspace(ThreadingHTTPServer):
                 if revision != self.mail_revision:
                     continue
                 if ready:
+                    self.mail_cancel.clear()
                     self.mail_status = {'state': 'running', 'message': 'Проверяем почту…'}
                 elif profile['login'] and secret:
                     self.mail_status = {'state': 'choose-folder', 'message': 'Выберите папку почты в настройках.'}
@@ -165,26 +184,33 @@ class Workspace(ThreadingHTTPServer):
             if ready:
                 profile['period'] = profile['period'] or web_mail.previous_year()
                 try:
-                    count, issues = web_mail.synchronize(profile, secret, self.data, storage, self.lock, self.stop)
-                    self.mail_status = {'state': 'error' if issues else 'done',
-                                        'message': f'Получено писем: {count}', 'issues': issues[:10]}
+                    count, issues = web_mail.synchronize(profile, secret, self.data, storage, self.lock, self.mail_cancel,
+                                                         database=database, expected_identity=self.registry.identity)
+                    status = {'state': 'error' if issues else 'done',
+                              'message': f'Получено писем: {count}', 'issues': issues[:10]}
+                except sqlite3.Error:
+                    status = {'state': 'error', 'message': 'База реестра недоступна. Проверьте подключение диска.'}
                 except (OSError, RuntimeError, ValueError, imaplib.IMAP4.error):
-                    self.mail_status = {'state': 'error', 'message': 'Проверьте подключение к почте и пароль приложения.'}
+                    status = {'state': 'error', 'message': 'Проверьте подключение к почте и пароль приложения.'}
+                with self.lock:
+                    if revision == self.mail_revision:
+                        self.mail_status = status
             self.wake.wait(profile['minutes'] * 60 if ready and profile['minutes'] else None)
 
     def server_close(self):
         self.stop.set()
+        self.mail_cancel.set()
         self.wake.set()
         super().server_close()
         if self.worker is not None:
             self.worker.join()
+        self.registry.close()
 
-
-def saved_mail_secret(profile):
-    try:
-        return credential(profile)
-    except RuntimeError:
-        return None
+    def saved_mail_secret(self, profile):
+        try:
+            return mail_password(self.registry.identity, profile)
+        except (OSError, RuntimeError):
+            return None
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -222,7 +248,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             path = urlsplit(self.path).path
-            if self.command == 'GET' and path in ASSETS:
+            if self.command == 'GET' and (path in ASSETS or path == '/api/health'):
                 action(path)
                 return
             self.token = self.session_token()
@@ -239,6 +265,8 @@ class Handler(BaseHTTPRequestHandler):
             self.json({'error': str(error)}, 404)
         except (ValueError, OSError) as error:
             self.json({'error': str(error)}, 400)
+        except sqlite3.Error:
+            self.json({'error': 'База реестра недоступна. Проверьте подключение диска.'}, 503)
         except Exception:
             logging.exception('Ошибка приложения')
             self.json({'error': 'Внутренняя ошибка приложения'}, 500)
@@ -306,6 +334,9 @@ class Handler(BaseHTTPRequestHandler):
             raise LookupError('Письмо не найдено')
 
     def get(self, path):
+        if path == '/api/health':
+            self.json({'app': 'bonit-report-intake'})
+            return
         if path in ASSETS:
             name, mime = ASSETS[path]
             self.reply((STATIC / name).read_bytes(), mime + '; charset=utf-8')
@@ -323,7 +354,7 @@ class Handler(BaseHTTPRequestHandler):
             with self.server.lock, self.server.register() as register:
                 profile = web_mail.profile_settings(register)
                 secret = self.server.secret
-            secret = (secret or saved_mail_secret(profile)) if profile['login'] else None
+            secret = (secret or self.server.saved_mail_secret(profile)) if profile['login'] else None
             if not secret:
                 raise ValueError('Подключите почту через кнопку в верхней панели.')
             try:
@@ -343,7 +374,8 @@ class Handler(BaseHTTPRequestHandler):
                 profile = web_mail.profile_settings(register)
                 response = {key: profile.get(key, '') for key in ('folder', 'folder_key', 'descendants', 'minutes', 'period')}
                 response.update(default_period=web_mail.previous_year(), storage=str(register.storage),
-                                storage_error=register.storage_error)
+                                storage_error=register.storage_error, database=str(self.server.registry.database.parent),
+                                database_default=self.server.registry.database == default_database(register.storage))
             elif path == '/api/mail-connection':
                 self.require_admin()
                 profile = web_mail.profile_settings(register)
@@ -418,6 +450,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.require_admin()
                 self.server.wake.set()
                 response = {'ok': True}
+            elif path == '/api/mail-disconnect':
+                self.require_admin()
+                response = self.disconnect_mail(register)
             elif path == '/api/settings':
                 self.require_admin()
                 response = self.save_settings(register, data)
@@ -478,11 +513,14 @@ class Handler(BaseHTTPRequestHandler):
         storage = str(data.get('storage', register.storage)).strip()
         if not storage or not Path(storage).expanduser().is_absolute():
             raise ValueError('Укажите абсолютный путь к папке на сервере')
-        register.save_profile(profile, storage, folder_key=folder_key)
-        self.server.storage = register.storage
+        directory = str(data.get('database', self.server.registry.database.parent)).strip()
+        if (directory == str(self.server.registry.database.parent)
+                and self.server.registry.database == default_database(register.storage)):
+            directory = ''
+        self.server.registry.configure(register, profile, storage, directory, folder_key)
         self.server.mail_revision += 1
         self.server.wake.set()
-        return {'storage_error': register.storage_error}
+        return {'storage_error': register.storage_error if self.server.storage == register.storage else ''}
 
     def connect_mail(self, data):
         host = str(data.get('host', '')).strip()
@@ -498,7 +536,7 @@ class Handler(BaseHTTPRequestHandler):
                 secret = secret or self.server.secret
             revision = self.server.mail_revision
         profile = {**previous, 'host': host, 'port': port, 'login': login}
-        secret = secret or saved_mail_secret(profile)
+        secret = secret or self.server.saved_mail_secret(profile)
         if not secret:
             raise ValueError('Введите пароль приложения для IMAP')
         try:
@@ -511,11 +549,39 @@ class Handler(BaseHTTPRequestHandler):
             if not same_account:
                 profile['folder'] = ''
                 profile.pop('folder_key', None)
+                if previous.get('mail_saved') and previous['login']:
+                    try:
+                        mail_password(self.server.registry.identity, previous, remove=True)
+                    except (OSError, RuntimeError) as error:
+                        raise ValueError('Не удалось удалить прежнее подключение из системного хранилища') from error
+                profile.pop('mail_saved', None)
+            try:
+                mail_password(self.server.registry.identity, profile, value=secret)
+                profile['mail_saved'] = True
+            except (OSError, RuntimeError):
+                pass
             register.save_profile(profile, register.storage, folder_key=profile.get('folder_key', ''))
             self.server.secret = secret
             self.server.mail_revision += 1
             self.server.wake.set()
-        return {'needs_folder': not profile['folder']}
+        return {'needs_folder': not profile['folder'], 'mail_saved': bool(profile.get('mail_saved'))}
+
+    def disconnect_mail(self, register):
+        profile = web_mail.profile_settings(register)
+        if profile.get('mail_saved'):
+            try:
+                mail_password(self.server.registry.identity, profile, remove=True)
+            except (OSError, RuntimeError) as error:
+                raise ValueError('Откройте системное хранилище паролей и повторите отключение почты') from error
+        profile['login'] = ''
+        profile.pop('mail_saved', None)
+        register.save_profile(profile, register.storage, folder_key=profile.get('folder_key', ''))
+        self.server.secret = ''
+        self.server.mail_cancel.set()
+        self.server.mail_revision += 1
+        self.server.mail_status = {'state': 'idle', 'message': 'Почта отключена.'}
+        self.server.wake.set()
+        return {'ok': True}
 
     def update(self, register, ident, action, data):
         letter = detail(register, ident)
@@ -586,10 +652,23 @@ class Handler(BaseHTTPRequestHandler):
         return response
 
 
+def workspace_options(bind, hosts, accounts_path, cert, key):
+    tls = None
+    if cert and key:
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(cert, key)
+    elif cert or key:
+        raise ValueError('Укажите сертификат и ключ TLS вместе')
+    if bind != '127.0.0.1' and not (tls and accounts_path and hosts):
+        raise ValueError('Для запуска по сети укажите адрес сервера, учётные записи, сертификат и ключ.')
+    return {'bind': bind, 'hosts': hosts, 'accounts': load_accounts(Path(accounts_path)) if accounts_path else None,
+            'tls': tls}
+
+
 def main():
     parser = argparse.ArgumentParser(description='Веб-приложение «Приём отчётности»')
     parser.add_argument('--port', type=int, default=8765)
-    parser.add_argument('--data', type=Path, default=default_data().with_name('Bonit Web'))
+    parser.add_argument('--data', type=Path, default=default_data().with_name('Bonit Workspace'))
     parser.add_argument('--storage', type=Path)
     parser.add_argument('--bind', default='127.0.0.1')
     parser.add_argument('--host', action='append', default=[], help='IP или DNS-имя для входа в браузере')
@@ -601,19 +680,13 @@ def main():
     if args.hash_password:
         print(make_password_hash())
         return
-    tls = None
-    if args.tls_cert and args.tls_key:
-        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        tls.load_cert_chain(args.tls_cert, args.tls_key)
-    elif args.tls_cert or args.tls_key:
-        parser.error('Укажите сертификат и ключ TLS вместе')
-    if args.bind != '127.0.0.1' and not (tls and args.accounts and args.host):
-        parser.error('Для доступа по сети требуются --accounts, --host, --tls-cert и --tls-key')
-    accounts = load_accounts(args.accounts) if args.accounts else None
+    try:
+        options = workspace_options(args.bind, args.host, args.accounts, args.tls_cert, args.tls_key)
+    except ValueError as error:
+        parser.error(str(error))
     data = args.data.expanduser().resolve()
     with process_lock(data):
-        storage = (args.storage or saved_storage(data)).expanduser().resolve()
-        with Workspace(args.port, data, storage, bind=args.bind, accounts=accounts, tls=tls, hosts=args.host) as server:
+        with Workspace(args.port, data, args.storage, **options) as server:
             print(f'Приём отчётности: {server.scheme}://{(args.host or [args.bind])[0]}:{server.server_port}', flush=True)
             try:
                 server.serve_forever()

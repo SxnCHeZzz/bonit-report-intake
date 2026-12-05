@@ -64,15 +64,28 @@ def effective_format(name, signature):
 
 
 class Register:
-    def __init__(self, data, storage):
+    def __init__(self, data, storage, *, database=None, expected_identity=None):
         self.data = Path(data).resolve()
         self.data.mkdir(parents=True, mode=0o700, exist_ok=True)
         self.stage = self.data / 'ожидающие-и-резервные-копии'
         self.stage.mkdir(mode=0o700, exist_ok=True)
         self.storage = Path(storage).absolute()
-        self.db = sqlite3.connect(self.data / 'register.sqlite3', timeout=10)
+        if database is None:
+            self.db = sqlite3.connect(self.data / 'register.sqlite3', timeout=10)
+            self.db.execute('PRAGMA journal_mode=WAL')
+        else:
+            self.db = sqlite3.connect(Path(database).as_uri() + '?mode=rw', uri=True, timeout=10)
+            try:
+                if expected_identity is not None:
+                    identity = self.db.execute("SELECT value FROM metadata WHERE key='uuid'").fetchone()
+                    if identity is None or identity[0] != expected_identity:
+                        raise OSError('По сохранённому пути находится другая база реестра')
+                if self.db.execute('PRAGMA journal_mode=DELETE').fetchone()[0] != 'delete':
+                    raise OSError('Диск не поддерживает нужный режим записи реестра')
+            except (OSError, sqlite3.Error):
+                self.db.close()
+                raise
         self.db.row_factory = sqlite3.Row
-        self.db.execute('PRAGMA journal_mode=WAL')
         self.db.execute('PRAGMA synchronous=FULL')
         version = self.db.execute('PRAGMA user_version').fetchone()[0]
         if version > 3:
@@ -119,8 +132,9 @@ class Register:
                     handle.flush()
                     os.fsync(handle.fileno())
         self.verify_storage()
-        with self.db:
-            self.db.execute("INSERT OR REPLACE INTO metadata VALUES ('storage', ?)", (str(self.storage),))
+        if previous is None or previous[0] != str(self.storage):
+            with self.db:
+                self.db.execute("INSERT OR REPLACE INTO metadata VALUES ('storage', ?)", (str(self.storage),))
 
     def verify_storage(self):
         marker = self.storage / MARKER
@@ -649,6 +663,8 @@ class Register:
         configuration = {key: values[key] for key in DEFAULTS}
         if folder_key:
             configuration['folder_key'] = folder_key
+        if values.get('mail_saved'):
+            configuration['mail_saved'] = True
         storage = Path(storage).expanduser().absolute()
         old_storage = self.storage
         if storage != old_storage:

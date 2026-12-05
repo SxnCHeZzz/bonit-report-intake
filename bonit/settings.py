@@ -49,9 +49,7 @@ def restore_db(source, destination):
     return target
 
 
-def credential(profile, value=None):
-    if not profile['login']:
-        return None
+def system_keyring():
     try:
         import keyring
         backend = keyring.get_keyring()
@@ -61,16 +59,24 @@ def credential(profile, value=None):
             raise RuntimeError('Системное хранилище паролей недоступно')
     except ImportError as exc:
         raise RuntimeError('Для сохранения пароля в системном хранилище установите keyring') from exc
+    return backend
+
+
+def credential(profile, value=None):
+    if not profile['login']:
+        return None
+    backend = system_keyring()
     service = f"Bonit/IMAP/{profile['host']}:{profile['port']}"
     if value is not None:
-        keyring.set_password(service, profile['login'], value)
-    return keyring.get_password(service, profile['login'])
+        backend.set_password(service, profile['login'], value)
+    return backend.get_password(service, profile['login'])
 
 
 @contextmanager
-def process_lock(data):
-    data.mkdir(mode=0o700, parents=True, exist_ok=True)
-    file = (data / '.app.lock').open('a+b')
+def process_lock(data, *, filename='.app.lock', create=True):
+    if create:
+        data.mkdir(mode=0o700, parents=True, exist_ok=True)
+    file = (data / filename).open('a+b')
     try:
         if os.name == 'nt':
             import msvcrt
