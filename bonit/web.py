@@ -1,0 +1,552 @@
+"""Local browser workspace backed by the existing Bonit register."""
+
+import argparse
+import imaplib
+import json
+import logging
+import re
+import ssl
+import tempfile
+import threading
+import time
+from contextlib import closing
+from http.cookies import CookieError, SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import quote, unquote, urlsplit
+
+from . import imap, web_mail
+from .archives import MAX_FILE
+from .message import web_link
+from .model import MAX_EMAIL, Register
+from .regions import REGIONS, region_label
+from .rules import KINDS
+from .settings import credential, default_data, process_lock, saved_storage
+from .web_accounts import SessionStore, load_accounts, make_password_hash
+from .web_storage import folder_options
+
+STATIC = Path(__file__).with_name('web_static')
+ASSETS = {'/': ('index.html', 'text/html'), '/app.css': ('app.css', 'text/css'),
+          '/app.js': ('app.js', 'text/javascript')}
+SCHEMA = '''
+CREATE TABLE IF NOT EXISTS web_letters (
+    email_id TEXT PRIMARY KEY REFERENCES emails(id), informational INTEGER NOT NULL DEFAULT 0,
+    completed INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS web_link_confirmations (link_id INTEGER PRIMARY KEY REFERENCES links(id));
+CREATE TABLE IF NOT EXISTS web_mail_cursor (folder TEXT PRIMARY KEY, epoch TEXT NOT NULL, last_uid INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS web_mail_queue (folder TEXT, epoch TEXT, uid INTEGER, PRIMARY KEY(folder, epoch, uid));
+'''
+
+
+def letter_flags(register, ident):
+    row = register.db.execute('SELECT informational,completed FROM web_letters WHERE email_id=?', (ident,)).fetchone()
+    return dict(row) if row else {'informational': 0, 'completed': 0}
+
+
+def link_waiting(register, ident):
+    return register.db.execute('''SELECT count(*) FROM links WHERE email_id=? AND status<>'ignored'
+        AND NOT EXISTS (SELECT 1 FROM web_link_confirmations WHERE link_id=links.id)''', (ident,)).fetchone()[0]
+
+
+def letter_summary(register, row):
+    result = {key: row[key] for key in ('id', 'subject', 'sender', 'region', 'period', 'received', 'sent', 'registered')}
+    result.update(letter_flags(register, row['id']))
+    result['region_name'] = region_label(row['region'])
+    return result
+
+
+def inbox(register, operator):
+    result = []
+    for row in register.inbox():
+        if not operator.sees(row['region']):
+            continue
+        item = letter_summary(register, row)
+        item['files'] = row['count_files']
+        item['links'] = row['count_links']
+        if row['errors'] or not row['parsed']:
+            item.update(status='error', status_name='Ошибка обработки')
+        elif item['completed']:
+            item.update(status='done', status_name='Обработано')
+        elif link_waiting(register, row['id']):
+            item.update(status='cloud', status_name='Ожидает файлы')
+        elif not row['region'] or not row['region_confirmed']:
+            item.update(status='review', status_name='Уточнить регион')
+        else:
+            item.update(status='review', status_name='На проверке')
+        result.append(item)
+    return result
+
+
+def detail(register, ident):
+    mail, files, links = register.detail(ident)
+    if mail is None:
+        raise LookupError('Письмо не найдено')
+    result = letter_summary(register, mail)
+    result.update(body=mail['body'], region_confirmed=mail['region_confirmed'], parsed=mail['parsed'])
+    result['files'] = []
+    for row in files:
+        item = {key: row[key] for key in ('id', 'parent_id', 'link_id', 'source', 'name', 'size', 'file_format',
+                'state', 'archive_state', 'kind', 'direction', 'farm', 'qualifier', 'review', 'evidence')}
+        item['issue'] = row['archive_issue'] or row['issue']
+        item['document'] = not (row['archive_state'] or row['source'] == 'original' or row['file_format'] == '.eml')
+        item['review_problem'] = register.review_problem(row, mail) if item['document'] else ''
+        result['files'].append(item)
+    result['links'] = []
+    for row in links:
+        confirmed = register.db.execute('SELECT 1 FROM web_link_confirmations WHERE link_id=?', (row['id'],)).fetchone()
+        item = {key: row[key] for key in ('id', 'name', 'domain', 'status')}
+        item.update(url=row['url'] if web_link(row['url']) else '', confirmed=bool(confirmed))
+        result['links'].append(item)
+    return result
+
+
+class OperatorRegister(Register):
+    def __init__(self, data, storage, operator):
+        super().__init__(data, storage)
+        self.operator = operator
+
+    def audit(self, event, ident, payload):
+        super().audit(event, ident, {**payload, 'оператор': self.operator.name})
+
+
+class Workspace(ThreadingHTTPServer):
+    def __init__(self, port, data, storage, *, bind='127.0.0.1', accounts=None, tls=None, hosts=()):
+        self.data = data
+        self.storage = storage
+        self.lock = threading.RLock()
+        self.stop = threading.Event()
+        self.wake = threading.Event()
+        self.secret = ''
+        self.access = SessionStore(data, accounts)
+        self.login_lock = threading.Lock()
+        self.login_failures = {}
+        self.scheme = 'https' if tls else 'http'
+        self.mail_status = {'state': 'idle', 'message': ''}
+        self.worker = None
+        with closing(Register(data, storage)) as register:
+            register.db.executescript(SCHEMA)
+        super().__init__((bind, port), Handler)
+        self.hosts = {f'{host}:{self.server_port}' for host in (hosts or (bind, 'localhost'))}
+        if self.server_port == (443 if tls else 80):
+            self.hosts.update(hosts or (bind, 'localhost'))
+        if tls:
+            self.socket = tls.wrap_socket(self.socket, server_side=True, do_handshake_on_connect=False)
+        self.worker = threading.Thread(target=self.mail_loop, daemon=True)
+        self.worker.start()
+
+    def register(self, operator=None):
+        instance = OperatorRegister(self.data, self.storage, operator) if operator else Register(self.data, self.storage)
+        return closing(instance)
+
+    def mail_loop(self):
+        while not self.stop.is_set():
+            with self.lock, self.register() as register:
+                profile = register.profile()
+                storage = self.storage
+                secret = self.secret
+            if profile['login'] and not secret:
+                try:
+                    secret = credential(profile)
+                except RuntimeError:
+                    pass
+            if profile['login'] and secret:
+                self.mail_status = {'state': 'running', 'message': 'Проверяем почту…'}
+                try:
+                    count, issues = web_mail.synchronize(profile, secret, self.data, storage, self.lock, self.stop)
+                    self.mail_status = {'state': 'error' if issues else 'done',
+                                        'message': f'Получено писем: {count}', 'issues': issues[:10]}
+                except (OSError, RuntimeError, ValueError, imaplib.IMAP4.error):
+                    self.mail_status = {'state': 'error', 'message': 'Проверьте подключение к почте и пароль приложения.'}
+            else:
+                self.mail_status = {'state': 'idle', 'message': 'Подключите почту в настройках.'}
+            self.wake.wait(max(1, profile['minutes']) * 60 if profile['minutes'] and secret else None)
+            self.wake.clear()
+
+    def server_close(self):
+        self.stop.set()
+        self.wake.set()
+        super().server_close()
+        if self.worker is not None:
+            self.worker.join()
+
+
+class Handler(BaseHTTPRequestHandler):
+    timeout = 45
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def allowed(self):
+        host = self.headers.get('Host')
+        origin = self.headers.get('Origin')
+        return host in self.server.hosts and (origin is None or origin == f'{self.server.scheme}://{host}')
+
+    def reply(self, body, mime, status=200, *, disposition=None):
+        self.send_response(status)
+        self.send_header('Content-Type', mime)
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.send_header('Referrer-Policy', 'no-referrer')
+        self.send_header('Content-Security-Policy', "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
+        if cookie := getattr(self, 'session_cookie', None):
+            self.send_header('Set-Cookie', cookie)
+        if disposition:
+            self.send_header('Content-Disposition', disposition)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def json(self, data, status=200):
+        self.reply(json.dumps(data, ensure_ascii=False).encode(), 'application/json; charset=utf-8', status)
+
+    def run_request(self, action):
+        if not self.allowed():
+            self.json({'error': 'Недопустимый адрес запроса'}, 403)
+            return
+        try:
+            path = urlsplit(self.path).path
+            if self.command == 'GET' and path in ASSETS:
+                action(path)
+                return
+            self.token = self.session_token()
+            self.operator = self.server.access.operator(self.token)
+            public = ((self.command == 'GET' and path == '/api/session')
+                      or (self.command == 'POST' and path in {'/api/login', '/api/logout'}))
+            if self.operator is None and not public:
+                self.json({'error': 'Войдите под своей учётной записью'}, 401)
+                return
+            action(path)
+        except PermissionError as error:
+            self.json({'error': str(error)}, 403)
+        except LookupError as error:
+            self.json({'error': str(error)}, 404)
+        except (ValueError, OSError) as error:
+            self.json({'error': str(error)}, 400)
+        except Exception:
+            logging.exception('Ошибка приложения')
+            self.json({'error': 'Внутренняя ошибка приложения'}, 500)
+
+    def do_GET(self):
+        self.run_request(self.get)
+
+    def do_POST(self):
+        self.run_request(self.post)
+
+    def session_token(self):
+        try:
+            cookie = SimpleCookie(self.headers.get('Cookie', ''))
+        except CookieError:
+            return ''
+        return cookie['bonit_session'].value if 'bonit_session' in cookie else ''
+
+    def set_session_cookie(self, token, lifetime=None):
+        cookie = SimpleCookie()
+        cookie['bonit_session'] = token
+        value = cookie['bonit_session']
+        value['path'] = '/'
+        value['httponly'] = True
+        value['samesite'] = 'Strict'
+        if lifetime is not None:
+            value['max-age'] = lifetime
+        if self.server.scheme == 'https':
+            value['secure'] = True
+        self.session_cookie = value.OutputString()
+
+    def login(self, data):
+        name, password = data.get('email'), data.get('password')
+        if not isinstance(name, str) or not isinstance(password, str):
+            raise ValueError('Введите почту и пароль')
+        address = self.client_address[0]
+        with self.server.login_lock:
+            now = time.monotonic()
+            failures = self.server.login_failures
+            for peer in [peer for peer, (_, until) in failures.items() if until <= now]:
+                del failures[peer]
+            attempts, until = failures.get(address, (0, now + 60))
+            if attempts >= 10:
+                self.json({'error': 'Слишком много попыток. Попробуйте через минуту.'}, 429)
+                return
+            if data.get('setup') is True:
+                operator = self.server.access.create_admin(name, password)
+            else:
+                operator = self.server.access.sign_in(name, password)
+            if operator is None:
+                failures[address] = (attempts + 1, until)
+                self.json({'error': 'Неверная почта или пароль'}, 401)
+                return
+            failures.pop(address, None)
+        self.server.access.revoke(self.token)
+        self.set_session_cookie(*self.server.access.issue(operator, data.get('remember') is True))
+        self.json({'user': operator.name, 'admin': operator.admin})
+
+    def require_admin(self):
+        if not self.operator.admin:
+            raise PermissionError('Действие доступно администратору')
+
+    def require_letter(self, register, ident):
+        mail = register.db.execute('SELECT region FROM emails WHERE id=?', (ident,)).fetchone()
+        if not mail or not self.operator.sees(mail['region']):
+            raise LookupError('Письмо не найдено')
+
+    def get(self, path):
+        if path in ASSETS:
+            name, mime = ASSETS[path]
+            self.reply((STATIC / name).read_bytes(), mime + '; charset=utf-8')
+            return
+        if path == '/api/session':
+            self.json({'user': self.operator.name if self.operator else None,
+                       'setup': self.operator is None and self.server.access.needs_setup()})
+            return
+        if path == '/api/mail-status':
+            info = self.server.mail_status
+            self.json(info if self.operator.admin else {'state': info['state'], 'message': ''})
+            return
+        with self.server.lock, self.server.register(self.operator) as register:
+            if path == '/api/inbox':
+                response = inbox(register, self.operator)
+            elif path == '/api/catalog':
+                response = {'kinds': KINDS, 'regions': {code: name for code, name in REGIONS.items()
+                            if self.operator.sees(code)}, 'admin': self.operator.admin}
+            elif path == '/api/settings':
+                self.require_admin()
+                response = {**register.profile(), 'storage': str(register.storage), 'storage_error': register.storage_error}
+            elif match := re.fullmatch(r'/api/letters/([a-f0-9]{32})', path):
+                self.require_letter(register, match[1])
+                response = detail(register, match[1])
+            elif match := re.fullmatch(r'/api/files/([a-f0-9]{32})(/source)?', path):
+                row = register.file(match[1])
+                self.require_letter(register, row['email_id'])
+                if row['state'] != 'stored':
+                    raise ValueError('Файл недоступен в хранилище')
+                if (match[2] and row['file_format'] in {'.xlsx', '.xlsm', '.xls', '.csv'}
+                        and row['size'] <= MAX_EMAIL):
+                    payload = register.file_path(row).read_bytes()
+                    filename = quote(row['name'])
+                    self.reply(payload, 'application/octet-stream', disposition=f"attachment; filename*=UTF-8''{filename}")
+                    return
+                if match[2] or row['file_format'] != '.pdf' or row['size'] > MAX_EMAIL:
+                    raise ValueError('Просмотр доступен для PDF до 80 МиБ')
+                filename = quote(row['name'])
+                payload = register.file_path(row).read_bytes()
+                if not payload.startswith(b'%PDF-'):
+                    raise ValueError('Содержимое файла не соответствует PDF')
+                self.reply(payload, 'application/pdf', disposition=f"inline; filename*=UTF-8''{filename}")
+                return
+            else:
+                raise LookupError('Страница не найдена')
+        self.json(response)
+
+    def length(self, maximum):
+        value = self.headers.get('Content-Length', '')
+        if not value.isascii() or not value.isdecimal() or len(value) > 12 or int(value) > maximum:
+            raise ValueError('Тело запроса отсутствует или превышает допустимый размер')
+        return int(value)
+
+    def post(self, path):
+        if self.headers.get('X-Bonit-Request') != 'workspace':
+            self.json({'error': 'Недопустимый источник запроса'}, 403)
+            return
+        upload = re.fullmatch(r'/api/(eml|letters/([a-f0-9]{32})/upload(?:/(\d{1,12}))?)', path)
+        if upload:
+            self.upload(upload[2], int(upload[3]) if upload[3] else None)
+            return
+        try:
+            data = json.loads(self.rfile.read(self.length(64 * 1024)))
+        except (ValueError, UnicodeError) as error:
+            raise ValueError('Не удалось прочитать параметры запроса') from error
+        if not isinstance(data, dict):
+            raise ValueError('Ожидался объект настроек')
+        if path == '/api/login':
+            self.login(data)
+            return
+        if path == '/api/logout':
+            self.server.access.revoke(self.token)
+            self.set_session_cookie('', 0)
+            self.json({'ok': True})
+            return
+        if path == '/api/storage-folders':
+            self.require_admin()
+            value = data.get('path', '')
+            if not isinstance(value, str) or '\x00' in value:
+                raise ValueError('Введите путь к папке на сервере')
+            self.json(folder_options(value, self.server.storage))
+            return
+        with self.server.lock, self.server.register(self.operator) as register:
+            if path == '/api/mail-check':
+                self.require_admin()
+                self.server.wake.set()
+                response = {'ok': True}
+            elif path == '/api/settings':
+                self.require_admin()
+                response = self.save_settings(register, data)
+            elif match := re.fullmatch(r'/api/letters/([a-f0-9]{32})/(region|information|complete|link|file|batch)', path):
+                self.require_letter(register, match[1])
+                response = self.update(register, match[1], match[2], data)
+            else:
+                raise LookupError('Действие не найдено')
+        self.json(response)
+
+    def upload(self, ident, link):
+        if not ident:
+            self.require_admin()
+        original = re.split(r'[/\\]', unquote(self.headers.get('X-File-Name', '')))[-1]
+        original = re.sub(r'[\x00-\x1f\x7f]', '', original).strip()
+        if not original or not ident and not original.lower().endswith('.eml'):
+            raise ValueError('Выберите файл письма в формате EML' if not ident else 'Укажите имя файла')
+        remaining = self.length(MAX_FILE if ident else MAX_EMAIL)
+        with tempfile.TemporaryDirectory(prefix='bonit-upload-', dir=self.server.data) as directory:
+            path = Path(directory) / 'upload'
+            with path.open('wb') as stream:
+                while remaining:
+                    chunk = self.rfile.read(min(remaining, 1024 * 1024))
+                    if not chunk:
+                        raise ValueError('Загрузка прервалась. Добавьте файл ещё раз.')
+                    stream.write(chunk)
+                    remaining -= len(chunk)
+            with self.server.lock, self.server.register(self.operator) as register:
+                if ident:
+                    self.require_letter(register, ident)
+                    file_id = register.add_manual(ident, path, link, name=original)
+                    with register.db:
+                        register.db.execute('UPDATE web_letters SET completed=0 WHERE email_id=?', (ident,))
+                        if link is not None:
+                            register.db.execute('DELETE FROM web_link_confirmations WHERE link_id=?', (link,))
+                    row = register.file(file_id)
+                    response = {'id': ident, 'issue': row['issue'] or row['archive_issue']}
+                else:
+                    response = {'id': register.import_eml(path)}
+        self.json(response)
+
+    def save_settings(self, register, data):
+        profile = register.profile()
+        for key in ('host', 'login', 'folder', 'period'):
+            profile[key] = str(data.get(key, profile[key])).strip()
+        profile['port'] = int(data.get('port', profile['port']))
+        profile['minutes'] = int(data.get('minutes', profile['minutes']))
+        profile['descendants'] = bool(data.get('descendants', profile['descendants']))
+        if not 1 <= profile['port'] <= 65535 or not 0 <= profile['minutes'] <= 1440:
+            raise ValueError('Проверьте порт и интервал проверки почты')
+        if profile['login'] and (not profile['folder'] or not profile['host']):
+            raise ValueError('Укажите сервер и папку почты')
+        if self.server.mail_status['state'] == 'running':
+            raise ValueError('Дождитесь окончания проверки почты и повторите сохранение')
+        previous = register.profile()
+        storage = str(data.get('storage', register.storage)).strip()
+        if not storage or not Path(storage).expanduser().is_absolute():
+            raise ValueError('Укажите абсолютный путь к папке на сервере')
+        register.save_profile(profile, storage)
+        self.server.storage = register.storage
+        if any(previous[key] != profile[key] for key in ('login', 'host', 'port')):
+            self.server.secret = ''
+        if data.get('password'):
+            self.server.secret = str(data['password'])
+        self.server.wake.set()
+        return {'storage_error': register.storage_error}
+
+    def update(self, register, ident, action, data):
+        letter = detail(register, ident)
+        response = {'ok': True}
+        if action == 'region':
+            region = str(data.get('region', ''))
+            if not self.operator.sees(region):
+                raise PermissionError('Выберите один из закреплённых за вами регионов')
+            if data.get('previous') != [letter['region'], letter['period']]:
+                raise ValueError('Регион или год уже изменили. Загрузите актуальную карточку письма.')
+            register.update_email(ident, region, str(data.get('period', '')))
+            with register.db:
+                register.db.execute('UPDATE web_letters SET completed=0 WHERE email_id=?', (ident,))
+        elif action == 'information':
+            with register.db:
+                register.db.execute('''INSERT INTO web_letters VALUES (?,?,0) ON CONFLICT(email_id)
+                    DO UPDATE SET informational=excluded.informational,completed=0''',
+                                    (ident, bool(data.get('enabled'))))
+                register.audit('Изменена отметка о письме', ident, {'информационное': bool(data.get('enabled'))})
+        elif action == 'complete':
+            if not letter['parsed'] or not letter['region'] or not letter['region_confirmed']:
+                raise ValueError('Подтвердите регион и дождитесь обработки письма')
+            if link_waiting(register, ident):
+                raise ValueError('Подтвердите получение файлов по ссылкам')
+            register.verify_storage()
+            if any(row['state'] != 'stored' or row['archive_state'] in {'pending', 'issues'} for row in letter['files']):
+                raise ValueError('Устраните ошибки у файлов письма')
+            if not letter['informational'] and any(row['document'] and row['review'] == 'pending' for row in letter['files']):
+                raise ValueError('Проверьте и примите документы письма')
+            with register.db:
+                register.db.execute('''INSERT INTO web_letters VALUES (?,0,1) ON CONFLICT(email_id)
+                    DO UPDATE SET completed=1''', (ident,))
+                register.audit('Письмо обработано', ident, {})
+        elif action == 'link':
+            link = next((row for row in letter['links'] if row['id'] == data.get('id')), None)
+            if not link:
+                raise LookupError('Ссылка не найдена в этом письме')
+            if not any(row['link_id'] == link['id'] and row['state'] == 'stored' for row in letter['files']):
+                raise ValueError('Добавьте и сохраните скачанные файлы перед подтверждением')
+            with register.db:
+                register.db.execute('INSERT OR IGNORE INTO web_link_confirmations VALUES (?)', (link['id'],))
+                register.audit('Загрузка по ссылке завершена', str(link['id']), {})
+        elif action == 'batch':
+            selected = data.get('ids')
+            permitted = {row['id'] for row in letter['files']}
+            if (not isinstance(selected, list) or not selected
+                    or not all(isinstance(item, str) and item in permitted for item in selected)):
+                raise ValueError('Выберите документы')
+            response['results'] = register.batch_accept(ident, selected)
+        else:
+            row = next((row for row in letter['files'] if row['id'] == data.get('id')), None)
+            if not row:
+                raise LookupError('Файл не найден в этом письме')
+            operation = data.get('operation')
+            if operation == 'edit':
+                fields = ('kind', 'direction', 'farm', 'qualifier')
+                if data.get('previous') != [row[key] for key in fields]:
+                    raise ValueError('Документ уже изменили. Загрузите актуальную карточку письма.')
+                register.edit(row['id'], *(str(data.get(key, row[key])).strip() for key in fields))
+                with register.db:
+                    register.db.execute('UPDATE web_letters SET completed=0 WHERE email_id=?', (ident,))
+            elif operation == 'accept':
+                register.accept(row['id'])
+            elif operation == 'retry':
+                register.retry_file(row['id'])
+            else:
+                raise LookupError('Действие с файлом не найдено')
+        return response
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Веб-приложение «Приём отчётности»')
+    parser.add_argument('--port', type=int, default=8765)
+    parser.add_argument('--data', type=Path, default=default_data().with_name('Bonit Web'))
+    parser.add_argument('--storage', type=Path)
+    parser.add_argument('--bind', default='127.0.0.1')
+    parser.add_argument('--host', action='append', default=[], help='IP или DNS-имя для входа в браузере')
+    parser.add_argument('--accounts', type=Path, help='JSON с учётными записями операторов')
+    parser.add_argument('--tls-cert', type=Path)
+    parser.add_argument('--tls-key', type=Path)
+    parser.add_argument('--hash-password', action='store_true', help='Сформировать хеш пароля оператора')
+    args = parser.parse_args()
+    if args.hash_password:
+        print(make_password_hash())
+        return
+    tls = None
+    if args.tls_cert and args.tls_key:
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(args.tls_cert, args.tls_key)
+    elif args.tls_cert or args.tls_key:
+        parser.error('Укажите сертификат и ключ TLS вместе')
+    if args.bind != '127.0.0.1' and not (tls and args.accounts and args.host):
+        parser.error('Для доступа по сети требуются --accounts, --host, --tls-cert и --tls-key')
+    accounts = load_accounts(args.accounts) if args.accounts else None
+    data = args.data.expanduser().resolve()
+    with process_lock(data):
+        storage = (args.storage or saved_storage(data)).expanduser().resolve()
+        with Workspace(args.port, data, storage, bind=args.bind, accounts=accounts, tls=tls, hosts=args.host) as server:
+            print(f'Приём отчётности: {server.scheme}://{(args.host or [args.bind])[0]}:{server.server_port}', flush=True)
+            try:
+                server.serve_forever()
+            except KeyboardInterrupt:
+                pass
+
+
+if __name__ == '__main__':
+    main()

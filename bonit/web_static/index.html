@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Приём отчётности</title>
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/" aria-label="Приём отчётности — входящие"><span class="brand-mark" aria-hidden="true">▤</span><strong>Приём отчётности</strong></a>
+    <div class="top-actions" id="account-actions" hidden>
+      <span class="connection" id="mail-indicator"><i></i><span>Локальный реестр</span></span>
+      <button class="button quiet" id="settings" type="button" hidden><span aria-hidden="true">⚙</span> Настройки</button>
+      <span class="account-name" id="account-name"></span>
+      <button class="button quiet" id="logout" type="button">Выйти</button>
+    </div>
+  </header>
+  <section class="auth-panel" id="auth-panel" aria-labelledby="auth-title" hidden>
+    <form id="auth-form" class="auth-card">
+      <div>
+        <h1 id="auth-title">Войдите в реестр</h1>
+        <p id="auth-description">Введите рабочую почту и пароль.</p>
+      </div>
+      <label class="field">Рабочая почта<input id="auth-email" name="email" type="text" inputmode="email" autocomplete="username" autocapitalize="none" maxlength="254" required placeholder="name@example.ru"></label>
+      <label class="field">Пароль<input id="auth-password" name="password" type="password" autocomplete="current-password" maxlength="256" required></label>
+      <label class="check-label"><input type="checkbox" name="remember" checked> Запомнить вход на этом устройстве</label>
+      <p class="file-issue" id="auth-error" role="alert" hidden></p>
+      <button class="button primary" type="submit" id="auth-submit">Войти</button>
+    </form>
+  </section>
+  <main id="application" hidden>
+    <section class="heading" aria-labelledby="page-title">
+      <div><h1 id="page-title">Входящие</h1><p>Письма, вложения и документы по регионам</p></div>
+      <div class="heading-actions">
+        <button class="button secondary" id="import" type="button" hidden><span aria-hidden="true">↑</span> Импорт EML</button>
+        <button class="button primary" id="check" type="button" hidden><span aria-hidden="true">↻</span> Проверить почту</button>
+      </div>
+    </section>
+    <div class="metrics" id="metrics" aria-label="Сводка по входящим"></div>
+    <section class="workspace" aria-label="Обработка писем">
+      <aside class="queue" aria-label="Список писем">
+        <div class="queue-header">
+          <div class="queue-title"><h2>Письма</h2><span id="queue-count" class="count"></span></div>
+          <label class="search"><span aria-hidden="true">⌕</span><input id="search" type="search" placeholder="Поиск по письмам" aria-label="Поиск по письмам"></label>
+          <div class="filters">
+            <select id="status" aria-label="Статус письма"><option value="all">Все статусы</option><option value="action">К обработке</option><option value="cloud">Ожидают файлы</option><option value="done">Обработаны</option><option value="error">Ошибки</option></select>
+            <select id="region-filter" aria-label="Регион письма"><option value="all">Все регионы</option></select>
+          </div>
+        </div>
+        <div id="letters" class="letters"></div>
+      </aside>
+      <section id="letter" class="letter" aria-label="Карточка письма" aria-busy="true"></section>
+    </section>
+  </main>
+  <dialog id="dialog"><div id="dialog-content"></div></dialog>
+  <input id="picker" type="file" hidden>
+  <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
+</body>
+</html>

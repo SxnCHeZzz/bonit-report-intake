@@ -3,8 +3,10 @@ import hashlib
 import imaplib
 import re
 import ssl
+import sys
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
+from pathlib import Path
 
 from .model import MAX_EMAIL
 
@@ -50,9 +52,19 @@ def folders(data, selected, descendants):
     return result
 
 
+def tls_context():
+    context = ssl.create_default_context()
+    if sys.platform == 'darwin':
+        paths = ssl.get_default_verify_paths()
+        system_bundle = Path('/etc/ssl/cert.pem')
+        if not (paths.cafile or paths.capath) and system_bundle.is_file():
+            context.load_verify_locations(cafile=str(system_bundle))
+    return context
+
+
 @contextmanager
 def connection(profile, secret):
-    conn = imaplib.IMAP4_SSL(profile['host'], profile['port'], ssl_context=ssl.create_default_context(), timeout=35)
+    conn = imaplib.IMAP4_SSL(profile['host'], profile['port'], ssl_context=tls_context(), timeout=35)
     try:
         # ASCII handles ordinary app passwords. Quoting also permits spaces in logins.
         conn.login(quoted(profile['login'].encode()), secret)

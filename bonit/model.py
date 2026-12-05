@@ -12,6 +12,7 @@ from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
+from .appendices import EXTENSIONS as CONTENT_EXTENSIONS, classify_content
 from .archives import ARCHIVES, CHUNK, MAX_DEPTH, MAX_FILE, ArchiveError, Budget, archive_entries, checked_path
 from .filenames import display_name
 from .message import parse_email
@@ -74,7 +75,7 @@ class Register:
         self.db.execute('PRAGMA journal_mode=WAL')
         self.db.execute('PRAGMA synchronous=FULL')
         version = self.db.execute('PRAGMA user_version').fetchone()[0]
-        if version > 2:
+        if version > 3:
             self.db.close()
             raise ValueError('База создана более новой версией приложения')
         self.db.executescript(Path(__file__).with_name('schema.sql').read_text(encoding='utf-8'))
@@ -89,6 +90,11 @@ class Register:
                 self.db.execute("ALTER TABLE files ADD COLUMN breed TEXT NOT NULL DEFAULT ''")
                 self.db.execute("ALTER TABLE files ADD COLUMN farm_status TEXT NOT NULL DEFAULT ''")
                 self.db.execute('PRAGMA user_version=2')
+        if version < 3:
+            self.db.execute('BEGIN')
+            with self.db:
+                self.db.execute('ALTER TABLE files ADD COLUMN content_checked INTEGER NOT NULL DEFAULT 0')
+                self.db.execute('PRAGMA user_version=3')
         with self.db:
             self.db.execute("INSERT OR IGNORE INTO metadata VALUES ('uuid', ?)", (uuid.uuid4().hex,))
         self.identity = self.db.execute("SELECT value FROM metadata WHERE key='uuid'").fetchone()[0]
@@ -183,6 +189,7 @@ class Register:
             if budget:
                 budget.consume(self.file(existing['id'])['size'])
             self.publish(existing['id'])
+            self.classify_file_contents(self.file(existing['id']))
             return existing['id']
         ident, staged, sha, size, extension, issue = self.stage_stream(stream, name, budget)
         if expected_hash is not None and sha != expected_hash:
@@ -210,7 +217,35 @@ class Register:
                  'pending' if (extension in ARCHIVES or VOLUMES.search(name)) and not issue else '', breed, farm_status),
             )
         self.publish(ident)
+        self.classify_file_contents(self.file(ident))
         return ident
+
+    def classify_file_contents(self, row):
+        if (row['content_checked'] or row['source'] == 'original' or row['archive_state']
+                or row['state'] == 'hold' or row['review'] != 'pending'
+                or row['evidence'] == 'Решение оператора' or row['file_format'] not in CONTENT_EXTENSIONS):
+            return False
+        path = self.stage / row['stage_path']
+        if not path.is_file() or path.is_symlink():
+            try:
+                self.verify_storage()
+                path = self.file_path(row)
+                if not path.is_file():
+                    return False
+            except (OSError, ValueError):
+                return False
+        result = classify_content(path, row['name'], row['relative_name'], row['file_format'])
+        with self.db:
+            if result:
+                keep_farm = result.kind in {'КРС-8', 'КРС-9'} and row['kind'] == result.kind
+                self.db.execute('''UPDATE files SET kind=?,qualifier=?,direction=?,evidence=?,farm=?,breed=?,
+                    farm_status=?,content_checked=1 WHERE id=?''', (result.kind,
+                    row['qualifier'] if keep_farm else result.qualifier, result.direction or row['direction'],
+                    result.evidence, row['farm'] if keep_farm else '', row['breed'] if keep_farm else '',
+                    row['farm_status'] if keep_farm else '', row['id']))
+            else:
+                self.db.execute('UPDATE files SET content_checked=1 WHERE id=?', (row['id'],))
+        return bool(result)
 
     def publish(self, ident, allow_conflict=False):
         row = self.file(ident)
@@ -287,7 +322,7 @@ class Register:
             raw = stream.read(MAX_EMAIL + 1)
         return self.ingest(raw, 'eml:' + hashlib.sha256(raw).hexdigest(), period=period)
 
-    def add_manual(self, email_id, path, link=None):
+    def add_manual(self, email_id, path, link=None, *, name=None):
         path = Path(path)
         if link is not None and not self.db.execute(
             'SELECT 1 FROM links WHERE id=? AND email_id=?', (link, email_id)
@@ -300,8 +335,9 @@ class Register:
         with path.open('rb') as stream:
             hasher = hashlib.file_digest(stream, 'sha256').hexdigest()
             stream.seek(0)
-            origin = f'manual:{link or 0}:{hasher}:{path.name}'
-            ident = self.upsert_file(email_id, origin, 'manual', path.name, path.name, stream,
+            name = path.name if name is None else name
+            origin = f'manual:{link or 0}:{hasher}:{name}'
+            ident = self.upsert_file(email_id, origin, 'manual', name, name, stream,
                                      link=link, expected_hash=hasher)
         self.expand(ident, Budget())
         self.update_region_evidence(email_id)
@@ -402,6 +438,7 @@ class Register:
             item = self.file(item['parent_id'])
             depth += 1
         self.expand(ident, Budget(), depth)
+        self.classify_file_contents(self.file(ident))
         self.update_region_evidence(item['email_id'])
 
     def update_email(self, ident, region, period):
@@ -457,7 +494,8 @@ class Register:
         mail = self.detail(row['email_id'])[0]
         if problem := self.review_problem(row, mail):
             raise ValueError(problem)
-        unique = row['id'] if row['kind'] in {'Сопроводительное письмо', 'Дополнительный материал', 'Пояснение'} else ''
+        unique = row['id'] if row['kind'] in {'Сопроводительное письмо', 'Дополнительный материал', 'Пояснение',
+                                             'Комплект приложений'} else ''
         qualifier, breed = normalized(row['qualifier']), normalized(row['breed'])
         # Keep existing keys for legacy rows whose sole qualifier was the breed.
         discriminator = qualifier if not breed or breed == qualifier else (
@@ -468,6 +506,8 @@ class Register:
     def accept(self, ident, replace=False, *, expected_current=None):
         self.publish(ident)
         row = self.file(ident)
+        if self.classify_file_contents(row):
+            row = self.file(ident)
         if row['state'] != 'stored' or row['source'] == 'original' or row['archive_state'] or row['file_format'] == '.eml':
             raise ValueError('Принять можно только сохранённый отчётный файл')
         key = self.file_key(row)
@@ -542,9 +582,10 @@ class Register:
             self.audit('Ссылка закрыта оператором', str(ident), {'причина': reason})
 
     def detail(self, ident):
-        return (self.db.execute('SELECT * FROM emails WHERE id=?', (ident,)).fetchone(),
-                self.db.execute('SELECT * FROM files WHERE email_id=? ORDER BY rowid', (ident,)).fetchall(),
-                self.db.execute('SELECT * FROM links WHERE email_id=? ORDER BY id', (ident,)).fetchall())
+        mail = self.db.execute('SELECT * FROM emails WHERE id=?', (ident,)).fetchone()
+        files = self.db.execute('SELECT * FROM files WHERE email_id=? ORDER BY rowid', (ident,)).fetchall()
+        files = [self.file(row['id']) if self.classify_file_contents(row) else row for row in files]
+        return mail, files, self.db.execute('SELECT * FROM links WHERE email_id=? ORDER BY id', (ident,)).fetchall()
 
     def history(self, ident):
         return self.db.execute("""SELECT * FROM audit WHERE object_id=? OR

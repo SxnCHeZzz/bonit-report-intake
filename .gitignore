@@ -29,3 +29,20 @@ __pycache__/
 ожидающие-и-резервные-копии/
 .app.lock
 .bonit-storage
+
+# Локальные данные, инструменты и материалы разработки
+/tests/
+/docs/superpowers/
+/docs/*-intake-test-report.md
+/.xerjignore
+/.xerj/
+/.agents/
+/.codex/
+/.claude/
+AGENTS.md
+CLAUDE.md
+accounts*.json
+*.xlsm
+*.idat
+/data/
+/storage/
