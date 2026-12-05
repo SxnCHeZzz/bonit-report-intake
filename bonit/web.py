@@ -118,6 +118,7 @@ class Workspace(ThreadingHTTPServer):
         self.stop = threading.Event()
         self.wake = threading.Event()
         self.secret = ''
+        self.mail_revision = 0
         self.access = SessionStore(data, accounts)
         self.login_lock = threading.Lock()
         self.login_failures = {}
@@ -141,27 +142,35 @@ class Workspace(ThreadingHTTPServer):
 
     def mail_loop(self):
         while not self.stop.is_set():
+            self.wake.clear()
             with self.lock, self.register() as register:
-                profile = register.profile()
+                profile = web_mail.profile_settings(register)
                 storage = self.storage
                 secret = self.secret
+                revision = self.mail_revision
             if profile['login'] and not secret:
-                try:
-                    secret = credential(profile)
-                except RuntimeError:
-                    pass
-            if profile['login'] and secret:
-                self.mail_status = {'state': 'running', 'message': 'Проверяем почту…'}
+                secret = saved_mail_secret(profile)
+            ready = bool(profile['login'] and secret and profile['folder'])
+            with self.lock:
+                if self.stop.is_set():
+                    return
+                if revision != self.mail_revision:
+                    continue
+                if ready:
+                    self.mail_status = {'state': 'running', 'message': 'Проверяем почту…'}
+                elif profile['login'] and secret:
+                    self.mail_status = {'state': 'choose-folder', 'message': 'Выберите папку почты в настройках.'}
+                else:
+                    self.mail_status = {'state': 'idle', 'message': 'Подключите почту для приёма новых писем.'}
+            if ready:
+                profile['period'] = profile['period'] or web_mail.previous_year()
                 try:
                     count, issues = web_mail.synchronize(profile, secret, self.data, storage, self.lock, self.stop)
                     self.mail_status = {'state': 'error' if issues else 'done',
                                         'message': f'Получено писем: {count}', 'issues': issues[:10]}
                 except (OSError, RuntimeError, ValueError, imaplib.IMAP4.error):
                     self.mail_status = {'state': 'error', 'message': 'Проверьте подключение к почте и пароль приложения.'}
-            else:
-                self.mail_status = {'state': 'idle', 'message': 'Подключите почту в настройках.'}
-            self.wake.wait(max(1, profile['minutes']) * 60 if profile['minutes'] and secret else None)
-            self.wake.clear()
+            self.wake.wait(profile['minutes'] * 60 if ready and profile['minutes'] else None)
 
     def server_close(self):
         self.stop.set()
@@ -169,6 +178,13 @@ class Workspace(ThreadingHTTPServer):
         super().server_close()
         if self.worker is not None:
             self.worker.join()
+
+
+def saved_mail_secret(profile):
+    try:
+        return credential(profile)
+    except RuntimeError:
+        return None
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -302,15 +318,36 @@ class Handler(BaseHTTPRequestHandler):
             info = self.server.mail_status
             self.json(info if self.operator.admin else {'state': info['state'], 'message': ''})
             return
+        if path == '/api/mail-folders':
+            self.require_admin()
+            with self.server.lock, self.server.register() as register:
+                profile = web_mail.profile_settings(register)
+                secret = self.server.secret
+            secret = (secret or saved_mail_secret(profile)) if profile['login'] else None
+            if not secret:
+                raise ValueError('Подключите почту через кнопку в верхней панели.')
+            try:
+                self.json(web_mail.list_folders(profile, secret))
+            except (OSError, RuntimeError, ValueError, imaplib.IMAP4.error) as error:
+                raise ValueError('Не удалось открыть список папок. Проверьте подключение почты.') from error
+            return
         with self.server.lock, self.server.register(self.operator) as register:
             if path == '/api/inbox':
                 response = inbox(register, self.operator)
             elif path == '/api/catalog':
                 response = {'kinds': KINDS, 'regions': {code: name for code, name in REGIONS.items()
-                            if self.operator.sees(code)}, 'admin': self.operator.admin}
+                            if self.operator.sees(code)}, 'admin': self.operator.admin,
+                            'default_period': web_mail.previous_year()}
             elif path == '/api/settings':
                 self.require_admin()
-                response = {**register.profile(), 'storage': str(register.storage), 'storage_error': register.storage_error}
+                profile = web_mail.profile_settings(register)
+                response = {key: profile.get(key, '') for key in ('folder', 'folder_key', 'descendants', 'minutes', 'period')}
+                response.update(default_period=web_mail.previous_year(), storage=str(register.storage),
+                                storage_error=register.storage_error)
+            elif path == '/api/mail-connection':
+                self.require_admin()
+                profile = web_mail.profile_settings(register)
+                response = {key: profile[key] for key in ('host', 'port', 'login')}
             elif match := re.fullmatch(r'/api/letters/([a-f0-9]{32})', path):
                 self.require_letter(register, match[1])
                 response = detail(register, match[1])
@@ -365,6 +402,10 @@ class Handler(BaseHTTPRequestHandler):
             self.set_session_cookie('', 0)
             self.json({'ok': True})
             return
+        if path == '/api/mail-connection':
+            self.require_admin()
+            self.json(self.connect_mail(data))
+            return
         if path == '/api/storage-folders':
             self.require_admin()
             value = data.get('path', '')
@@ -415,34 +456,66 @@ class Handler(BaseHTTPRequestHandler):
                     row = register.file(file_id)
                     response = {'id': ident, 'issue': row['issue'] or row['archive_issue']}
                 else:
-                    response = {'id': register.import_eml(path)}
+                    profile = web_mail.profile_settings(register)
+                    response = {'id': register.import_eml(path, period=profile['period'] or web_mail.previous_year())}
         self.json(response)
 
     def save_settings(self, register, data):
-        profile = register.profile()
-        for key in ('host', 'login', 'folder', 'period'):
-            profile[key] = str(data.get(key, profile[key])).strip()
-        profile['port'] = int(data.get('port', profile['port']))
+        profile = web_mail.profile_settings(register)
+        profile['folder'] = str(data.get('folder', profile['folder'])).strip()
+        folder_key = str(data.get('folder_key', profile.get('folder_key', '')))
+        profile['period'] = str(data.get('period') or profile['period'] or web_mail.previous_year()).strip()
         profile['minutes'] = int(data.get('minutes', profile['minutes']))
         profile['descendants'] = bool(data.get('descendants', profile['descendants']))
-        if not 1 <= profile['port'] <= 65535 or not 0 <= profile['minutes'] <= 1440:
-            raise ValueError('Проверьте порт и интервал проверки почты')
-        if profile['login'] and (not profile['folder'] or not profile['host']):
-            raise ValueError('Укажите сервер и папку почты')
+        if not 0 <= profile['minutes'] <= 1440:
+            raise ValueError('Проверьте частоту проверки почты')
+        if not re.fullmatch(r'20[0-9]{2}', profile['period']):
+            raise ValueError('Выберите отчётный год')
+        if len(profile['folder']) > 1024 or (folder_key and not re.fullmatch(r'(?:[a-f0-9]{2}){1,1024}', folder_key)):
+            raise ValueError('Выберите папку в списке почты')
         if self.server.mail_status['state'] == 'running':
             raise ValueError('Дождитесь окончания проверки почты и повторите сохранение')
-        previous = register.profile()
         storage = str(data.get('storage', register.storage)).strip()
         if not storage or not Path(storage).expanduser().is_absolute():
             raise ValueError('Укажите абсолютный путь к папке на сервере')
-        register.save_profile(profile, storage)
+        register.save_profile(profile, storage, folder_key=folder_key)
         self.server.storage = register.storage
-        if any(previous[key] != profile[key] for key in ('login', 'host', 'port')):
-            self.server.secret = ''
-        if data.get('password'):
-            self.server.secret = str(data['password'])
+        self.server.mail_revision += 1
         self.server.wake.set()
         return {'storage_error': register.storage_error}
+
+    def connect_mail(self, data):
+        host = str(data.get('host', '')).strip()
+        login = str(data.get('login', '')).strip()
+        port = int(data.get('port', '993'))
+        secret = str(data.get('password', ''))
+        if not host or not login or not 1 <= port <= 65535 or len(host) > 253 or any(c.isspace() for c in host):
+            raise ValueError('Проверьте адрес почты, сервер IMAP и порт')
+        with self.server.lock, self.server.register() as register:
+            previous = web_mail.profile_settings(register)
+            same_account = (host, port, login) == (previous['host'], previous['port'], previous['login'])
+            if same_account:
+                secret = secret or self.server.secret
+            revision = self.server.mail_revision
+        profile = {**previous, 'host': host, 'port': port, 'login': login}
+        secret = secret or saved_mail_secret(profile)
+        if not secret:
+            raise ValueError('Введите пароль приложения для IMAP')
+        try:
+            web_mail.list_folders(profile, secret)
+        except (OSError, RuntimeError, ValueError, imaplib.IMAP4.error) as error:
+            raise ValueError('Не удалось подключить почту. Проверьте сервер и пароль приложения.') from error
+        with self.server.lock, self.server.register(self.operator) as register:
+            if self.server.mail_status['state'] == 'running' or revision != self.server.mail_revision:
+                raise ValueError('Настройки изменились или идёт проверка почты. Повторите подключение.')
+            if not same_account:
+                profile['folder'] = ''
+                profile.pop('folder_key', None)
+            register.save_profile(profile, register.storage, folder_key=profile.get('folder_key', ''))
+            self.server.secret = secret
+            self.server.mail_revision += 1
+            self.server.wake.set()
+        return {'needs_folder': not profile['folder']}
 
     def update(self, register, ident, action, data):
         letter = detail(register, ident)

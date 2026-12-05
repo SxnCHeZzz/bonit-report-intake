@@ -4,9 +4,29 @@ import hashlib
 import imaplib
 import re
 from contextlib import closing
+from datetime import datetime, timedelta, timezone
 
 from . import imap
 from .model import MAX_EMAIL, Register
+
+WEB_DEFAULTS = {'folder': '', 'minutes': 10, 'descendants': False}
+
+
+def profile_settings(register):
+    return register.profile(defaults=WEB_DEFAULTS)
+
+
+def previous_year():
+    return str(datetime.now(timezone(timedelta(hours=3))).year - 1)
+
+
+def list_folders(profile, secret):
+    with imap.connection(profile, secret) as client:
+        status, response = client.list()
+        if status != 'OK':
+            raise RuntimeError('Не удалось получить список папок почты')
+    return [{'key': raw.hex(), 'parts': parts, 'selectable': selectable}
+            for raw, parts, selectable in imap.folder_entries(response)]
 
 
 def synchronize(profile, secret, data, storage, lock, stop):
@@ -18,7 +38,8 @@ def synchronize(profile, secret, data, storage, lock, stop):
         status, response = client.list()
         if status != 'OK':
             raise RuntimeError('Не удалось получить список папок')
-        for folder, label in imap.folders(response, profile['folder'], profile['descendants']):
+        for folder, label in imap.folders(response, profile['folder'], profile['descendants'],
+                                          folder_key=profile.get('folder_key', '')):
             if stop.is_set():
                 break
             try:

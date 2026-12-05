@@ -221,41 +221,140 @@ function renderLetter(preserve = false) {
   </div>`;
 }
 
-function formDialog(title, content, submit) {
+function formDialog(title, content, submit, afterSave) {
   $('#dialog-content').innerHTML = `<form><div class="dialog-head"><h2>${esc(title)}</h2>${button('Закрыть', 'close')}</div>${content}<p class="file-issue" role="alert" id="form-error"></p><div class="dialog-actions">${button('Отмена', 'close')}<button class="button primary" type="submit">Сохранить</button></div></form>`;
   const form = $('#dialog-content form');
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
     const submitButton = form.querySelector('[type=submit]');
     submitButton.disabled = true;
+    let result;
     try {
-      await submit(Object.fromEntries(new FormData(form)));
+      result = await submit(Object.fromEntries(new FormData(form)));
       dialog.close();
     } catch (error) {
       form.querySelector('#form-error').textContent = error.message;
+      return;
     } finally {
       submitButton.disabled = false;
     }
+    if (afterSave) await afterSave(result).catch((error) => notice(error.message, true));
   });
   dialog.showModal();
+  return form;
 }
 
-async function settings() {
+function yearField(saved, fallback) {
+  const selected = String(saved || fallback);
+  const years = new Set([selected, ...Array.from({ length: 11 }, (_, i) => String(Number(fallback) + 2 - i))]
+    .filter((year) => /^20[0-9]{2}$/.test(year)));
+  return `<label class="field">Отчётный год<select name="period">${[...years].sort((a, b) => Number(b) - Number(a))
+    .map((year) => option(year, year, selected)).join('')}</select></label>`;
+}
+
+const minuteForm = new Intl.PluralRules('ru');
+
+function frequencyLabel(value) {
+  if (!value) return 'Только вручную';
+  if (value === 1) return 'Каждую минуту';
+  const words = { one: 'минуту', few: 'минуты', many: 'минут', other: 'минуты' };
+  return `Каждые ${value} ${words[minuteForm.select(value)]}`;
+}
+
+async function settings(showMailFolders = false) {
   const config = await request('/api/settings');
-  formDialog('Настройки', `<h3>Хранилище</h3>
+  const slots = [...new Set([0, 5, 10, 15, 30, 60, Number(config.minutes)])].sort((a, b) => a - b);
+  const form = formDialog('Настройки', `<h3>Хранилище</h3>
     <div class="storage-field">${field('Путь к папке на сервере', 'storage', config.storage)}${button('Выбрать папку…', 'folder-open', 'secondary')}</div>
     <div id="storage-picker" class="storage-picker" aria-label="Выбор папки на сервере" hidden></div>
     ${config.storage_error ? `<p class="file-issue">${esc(config.storage_error)}</p>` : ''}
-    <h3>Почта</h3>${field('Почтовый аккаунт', 'login', config.login)}${field('Пароль приложения', 'password', '', 'password')}
-    <p class="hint">Пароль, введённый здесь, действует до остановки сервера. При первом подключении будут приниматься письма, полученные после начала отслеживания.</p>
-    <div class="form-grid">${field('Сервер IMAP', 'host', config.host)}${field('Порт', 'port', config.port, 'number')}</div>
-    ${field('Папка почты', 'folder', config.folder)}
-    <div class="form-grid">${field('Проверять каждые N минут (0 — вручную)', 'minutes', config.minutes, 'number')}${field('Отчётный год', 'period', config.period)}</div>
+    <h3>Приём почты</h3>
+    <div class="mail-folder-row"><div><strong>Папка почты</strong><p id="chosen-mail-folder" class="hint">${esc(config.folder || 'Папка не выбрана')}</p></div>
+      ${button('Выбрать папку почты…', 'mail-folders', 'secondary')}</div>
+    <input type="hidden" name="folder" value="${esc(config.folder)}">
+    <input type="hidden" name="folder_key" value="${esc(config.folder_key)}">
+    <div id="mail-folder-picker" class="storage-picker" aria-label="Папки почты" hidden></div>
+    <label class="field">Частота проверки почты
+      <input id="mail-frequency" type="range" min="0" max="${slots.length - 1}" step="1" value="${slots.indexOf(Number(config.minutes))}" aria-valuetext="${frequencyLabel(Number(config.minutes))}">
+    </label><output class="hint" for="mail-frequency">${frequencyLabel(Number(config.minutes))}</output>
+    <input type="hidden" name="minutes" value="${config.minutes}">
+    ${yearField(config.period, config.default_period)}
     <label class="check-label"><input type="checkbox" name="descendants" ${config.descendants ? 'checked' : ''}> Проверять вложенные папки</label>`, async (data) => {
     data.descendants = Boolean(data.descendants);
     const response = await request('/api/settings', data);
     notice(response.storage_error || 'Настройки сохранены', Boolean(response.storage_error));
   });
+  const slider = form.querySelector('#mail-frequency');
+  slider.addEventListener('input', () => {
+    const minutes = slots[Number(slider.value)];
+    const label = frequencyLabel(minutes);
+    slider.setAttribute('aria-valuetext', label);
+    form.querySelector('output').textContent = label;
+    form.elements.minutes.value = minutes;
+  });
+  if (showMailFolders) await openMailFolders();
+}
+
+async function mailConnection() {
+  const config = await request('/api/mail-connection');
+  formDialog('Подключение почты', `
+    ${field('Адрес почты', 'login', config.login || (state.user?.includes('@') ? state.user : ''))}
+    ${field('Пароль приложения для IMAP', 'password', '', 'password')}
+    <p class="hint">Пароль для входа в реестр задаётся отдельно. Введённый почтовый пароль действует до остановки сервера.</p>
+    <div class="form-grid">${field('Сервер IMAP', 'host', config.host)}${field('Порт', 'port', config.port, 'number')}</div>`,
+    (data) => request('/api/mail-connection', data), async (result) => {
+      notice('Почта подключена');
+      await updateMailStatus();
+      if (result.needs_folder) await settings(true);
+    });
+  $('#dialog button[type=submit]').textContent = 'Подключить';
+}
+
+function mailFolderTree(folders, current, pickedKey) {
+  const roots = new Map();
+  for (const folder of folders) {
+    let branch = roots;
+    for (const [index, name] of folder.parts.entries()) {
+      if (!branch.has(name)) branch.set(name, { name, children: new Map() });
+      const node = branch.get(name);
+      if (index === folder.parts.length - 1 && folder.selectable) node.key = folder.key;
+      branch = node.children;
+    }
+  }
+  function render(branch, parent = []) {
+    return `<ul>${[...branch.values()].sort((a, b) => a.name.localeCompare(b.name, 'ru')).map((node) => {
+      const path = [...parent, node.name];
+      const opened = parent.length === 0 || path.every((name, i) => current[i] === name);
+      const selected = node.key && (pickedKey === node.key || !pickedKey && current.join('/') === path.join('/'));
+      const select = node.key ? `<button type="button" class="button quiet" data-action="mail-folder-select" data-id="${esc(node.key)}" ${selected ? 'aria-current="true"' : ''}>${esc(node.children.size ? `Выбрать «${node.name}»` : node.name)}</button>` : '';
+      return node.children.size ? `<li><details ${opened ? 'open' : ''}><summary>${esc(node.name)}</summary>${select}${render(node.children, path)}</details></li>`
+        : `<li>${select || `<span class="hint">${esc(node.name)}</span>`}</li>`;
+    }).join('')}</ul>`;
+  }
+  return render(roots);
+}
+
+async function openMailFolders() {
+  const picker = $('#mail-folder-picker');
+  if (picker.getAttribute('aria-busy') === 'true') return;
+  const form = picker.closest('form');
+  picker.hidden = false;
+  picker.setAttribute('aria-busy', 'true');
+  picker.innerHTML = '<p class="hint">Загружаем папки почты…</p>';
+  try {
+    const folders = await request('/api/mail-folders');
+    if (!picker.isConnected || !dialog.open) return;
+    state.mailFolders = new Map(folders.filter((folder) => folder.selectable).map((folder) => [folder.key, folder.parts]));
+    const key = form.elements.folder_key.value;
+    const current = state.mailFolders.get(key) || form.elements.folder.value.split('/');
+    picker.innerHTML = `<div class="folder-location"><strong>Папки почты</strong>${button('Закрыть список', 'mail-folders-close')}</div>
+      <div class="mail-tree">${folders.length ? mailFolderTree(folders, current, key) : '<p class="hint">В ящике нет доступных папок.</p>'}</div>`;
+    (picker.querySelector('[aria-current=true]') || picker.querySelector('.mail-tree summary, .mail-tree button'))?.focus();
+  } catch (error) {
+    picker.innerHTML = `<p class="file-issue">${esc(error.message)}</p>${button('Закрыть список', 'mail-folders-close')}`;
+  } finally {
+    picker.setAttribute('aria-busy', 'false');
+  }
 }
 
 let folderRequest = 0;
@@ -358,7 +457,9 @@ async function updateMailStatus(show = false) {
   const info = await request('/api/mail-status');
   const indicator = $('#mail-indicator');
   indicator.dataset.state = info.state;
-  indicator.querySelector('span').textContent = { idle: 'Локальный реестр', running: 'Проверяем почту', done: 'Почта проверена', error: 'Ошибка почты' }[info.state];
+  indicator.querySelector('span').textContent = { idle: state.catalog.admin ? 'Подключить почту' : 'Локальный реестр',
+    'choose-folder': state.catalog.admin ? 'Выбрать папку почты' : 'Почта подключена',
+    running: 'Проверяем почту', done: 'Почта проверена', error: 'Ошибка почты' }[info.state];
   indicator.title = [info.message, ...(info.issues || [])].join('\n');
   $('#check').disabled = info.state === 'running';
   if (info.state !== state.mailStatus && ['done', 'error'].includes(info.state)) await loadInbox();
@@ -371,6 +472,19 @@ const actions = {
   'folder-nav': (path) => openFolder(path),
   'folder-use': (path) => { $('#dialog input[name=storage]').value = path; closeFolder(); },
   'folder-close': closeFolder,
+  'mail-folders': openMailFolders,
+  'mail-folders-close': () => {
+    $('#mail-folder-picker').hidden = true;
+    $('[data-action="mail-folders"]').focus();
+  },
+  'mail-folder-select': (key) => {
+    const form = $('#mail-folder-picker').closest('form');
+    const path = state.mailFolders.get(key).join('/');
+    form.elements.folder.value = path;
+    form.elements.folder_key.value = key;
+    $('#chosen-mail-folder').textContent = path;
+    actions['mail-folders-close']();
+  },
   letter: (id) => openLetter(id, true),
   back: () => { workspace.classList.remove('show-letter'); queue.querySelector('[aria-current=true]')?.focus(); },
   filter: (id) => { $('#status').value = id; renderQueue(); $(`.metric[data-id="${id}"]`)?.focus(); },
@@ -380,7 +494,7 @@ const actions = {
   region: () => {
     const row = state.letter;
     const options = Object.entries(state.catalog.regions).map(([code, name]) => `<option value="${esc(code)}">${esc(name)}</option>`).join('');
-    formDialog('Регион и отчётный год', `<label class="field">Код региона<input name="region" list="regions" value="${esc(row.region)}" inputmode="numeric" pattern="[0-9]{2,3}" required></label><datalist id="regions">${options}</datalist>${field('Отчётный год', 'period', row.period, 'number')}`,
+    formDialog('Регион и отчётный год', `<label class="field">Код региона<input name="region" list="regions" value="${esc(row.region)}" inputmode="numeric" pattern="[0-9]{2,3}" required></label><datalist id="regions">${options}</datalist>${yearField(row.period, state.catalog.default_period)}`,
       (data) => mutate('region', { ...data, previous: [row.region, row.period] }, 'Регион подтверждён'));
   },
   link: (id) => mutate('link', { id: Number(id) }, 'Загрузка по ссылке подтверждена'),
@@ -412,12 +526,20 @@ $('#status').addEventListener('change', renderQueue);
 $('#region-filter').addEventListener('change', renderQueue);
 $('#import').addEventListener('click', () => pick(true));
 $('#settings').addEventListener('click', () => settings().catch((error) => notice(error.message, true)));
+$('#mail-indicator').addEventListener('click', async () => {
+  try {
+    if (state.mailStatus === 'choose-folder') await settings(true);
+    else await mailConnection();
+  } catch (error) { notice(error.message, true); }
+});
 $('#logout').addEventListener('click', async () => {
   try { await request('/api/logout', {}); location.reload(); }
   catch (error) { notice(error.message, true); }
 });
 $('#check').addEventListener('click', async () => {
   try {
+    if (state.mailStatus === 'idle') { await mailConnection(); return; }
+    if (state.mailStatus === 'choose-folder') { await settings(true); return; }
     await request('/api/mail-check', {});
     setTimeout(() => updateMailStatus(true).catch((error) => notice(error.message, true)), 350);
   } catch (error) { notice(error.message, true); }
@@ -485,10 +607,12 @@ async function start() {
     return;
   }
   $('#account-name').textContent = session.user;
+  state.user = session.user;
   $('#account-name').title = session.user;
   $('#account-actions').hidden = false;
   $('#application').hidden = false;
   [state.catalog] = await Promise.all([request('/api/catalog'), loadInbox()]);
+  $('#mail-indicator').disabled = !state.catalog.admin;
   for (const selector of ['#settings', '#import', '#check']) $(selector).hidden = !state.catalog.admin;
   await openLetter(visibleLetters()[0]?.id);
   await updateMailStatus();

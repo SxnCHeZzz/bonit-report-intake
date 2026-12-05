@@ -639,14 +639,16 @@ class Register:
                 raise OSError('Проверка резервной копии не прошла')
         return target
 
-    def profile(self):
+    def profile(self, *, defaults=None):
         from .settings import DEFAULTS
         row = self.db.execute("SELECT value FROM metadata WHERE key='profile'").fetchone()
-        return {**DEFAULTS, **(json.loads(row[0]) if row else {})}
+        return {**DEFAULTS, **(defaults or {}), **(json.loads(row[0]) if row else {})}
 
-    def save_profile(self, values, storage):
+    def save_profile(self, values, storage, *, folder_key=''):
         from .settings import DEFAULTS
         configuration = {key: values[key] for key in DEFAULTS}
+        if folder_key:
+            configuration['folder_key'] = folder_key
         storage = Path(storage).expanduser().absolute()
         old_storage = self.storage
         if storage != old_storage:

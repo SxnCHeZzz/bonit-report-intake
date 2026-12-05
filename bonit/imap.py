@@ -24,8 +24,7 @@ def quoted(value):
     return b'"' + value.replace(b'\\', b'\\\\').replace(b'"', b'\\"') + b'"'
 
 
-def folders(data, selected, descendants):
-    entries = []
+def folder_entries(data):
     for line in data:
         if not isinstance(line, bytes):
             continue
@@ -35,13 +34,20 @@ def folders(data, selected, descendants):
         flags, delim, name = match.groups()
         if name.startswith(b'"'):
             name = re.sub(rb'\\(.)', rb'\1', name[1:-1])
-        delim = delim[1:-1] if delim != b'NIL' else b''
+        delim = re.sub(rb'\\(.)', rb'\1', delim[1:-1]) if delim != b'NIL' else b''
         parts = tuple(decode_name(part) for part in (name.split(delim) if delim else [name]))
-        entries.append((name, parts, b'\\NOSELECT' not in flags.upper()))
-    wanted = selected.casefold().strip().split('/')
-    paths = {parts[:i] for _, parts, _ in entries for i, part in enumerate(parts, 1)
-             if (len(wanted) == 1 and part.casefold() == wanted[0]) or
-                [p.casefold() for p in parts[:i]] == wanted}
+        yield name, parts, b'\\NOSELECT' not in flags.upper() and b'\\NONEXISTENT' not in flags.upper()
+
+
+def folders(data, selected, descendants, *, folder_key=''):
+    entries = list(folder_entries(data))
+    if folder_key:
+        paths = {parts for raw, parts, selectable in entries if selectable and raw.hex() == folder_key}
+    else:
+        wanted = selected.casefold().strip().split('/')
+        paths = {parts[:i] for _, parts, _ in entries for i, part in enumerate(parts, 1)
+                 if (len(wanted) == 1 and part.casefold() == wanted[0]) or
+                    [p.casefold() for p in parts[:i]] == wanted}
     if len(paths) != 1:
         raise ValueError(f'Папок с названием «{selected}» найдено: {len(paths)}. Можно указать полный путь через /')
     root = paths.pop()

@@ -30,6 +30,9 @@ a { color: var(--accent); }
 .connection i { width: 8px; height: 8px; border-radius: 50%; background: #6889a8; }
 .connection[data-state="done"] i { background: #248b68; }
 .connection[data-state="error"] i { background: var(--red); }
+.connection { background: transparent; border: 0; border-radius: 6px; padding: 5px 7px; }
+.connection:not(:disabled):hover { background: #eef4fa; }
+.connection:disabled { cursor: default; }
 .connection[data-state="running"] i { background: var(--accent); }
 main { max-width: 1482px; margin: auto; padding: 33px 26px 32px; }
 .heading { display: flex; justify-content: space-between; align-items: end; gap: 16px; margin-bottom: 23px; }
@@ -170,5 +173,14 @@ dialog form { display: grid; gap: 11px; }
 .folder-roots { gap: 3px; }
 .folder-list { display: grid; max-height: 175px; min-height: 38px; overflow-y: auto; margin: 3px; }
 .folder-list .button { justify-content: start; white-space: normal; text-align: left; min-height: 33px; }
+.mail-folder-row { display: flex; justify-content: space-between; gap: 8px; align-items: center; flex-wrap: wrap; font-size: 13px; }
+.mail-folder-row p { overflow-wrap: anywhere; }
+.mail-tree { max-height: 230px; overflow: auto; font-size: 13px; }
+.mail-tree ul { margin: 0; padding: 0 0 0 14px; list-style: none; }
+.mail-tree > ul { padding-inline-start: 2px; }
+.mail-tree summary { padding: 5px 4px; overflow-wrap: anywhere; }
+.mail-tree button { min-height: 30px; text-align: left; white-space: normal; justify-content: start; }
+.mail-tree button[aria-current="true"] { background: var(--selected); }
+#mail-frequency { width: 100%; padding: 0; accent-color: var(--accent); cursor: pointer; }
 @media (max-width: 730px) { .account-name { display: none; } .top-actions { gap: 3px; } .top-actions .button { padding-inline: 5px; } }
 @media (max-width: 365px) { .brand { gap: 5px; font-size: 14px; } .brand-mark { width: 25px; height: 25px; font-size: 16px; } .storage-field { grid-template-columns: 1fr; } }
