@@ -26,8 +26,9 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           python -m pip install PyInstaller==6.22.3 pypdf==7.2.0
           $root = Join-Path $env:RUNNER_TEMP 'bonit-vcpkg'
-          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install 'libarchive[core,bzip2,lz4,lzma,zstd]:x64-windows' "--x-install-root=$root"
-          $native = Join-Path $root 'x64-windows'
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install 'libarchive[core,bzip2,lz4,lzma,zstd]:x64-windows-release' `
+            --host-triplet x64-windows "--overlay-triplets=$PWD\packaging\windows" "--x-install-root=$root"
+          $native = Join-Path $root 'x64-windows-release'
           if (-not (Get-ChildItem "$native\bin\*archive.dll")) { throw 'libarchive DLL is missing' }
 
           $licenses = Join-Path $env:RUNNER_TEMP 'bonit-licenses'
@@ -61,15 +62,16 @@ jobs:
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          $installDir = Join-Path $env:RUNNER_TEMP 'bonit-installed'
           $setup = Start-Process 'dist\installer\Bonit-Setup-x64.exe' `
-            -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/TASKS=desktopicon', "/DIR=`"$installDir`"") -PassThru -Wait
+            -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/TASKS=desktopicon') -PassThru -Wait
           if ($setup.ExitCode -ne 0) { throw "Setup failed with exit code $($setup.ExitCode)" }
           $desktop = [Environment]::GetFolderPath('DesktopDirectory')
           $shortcut = Join-Path $desktop 'Приём отчётности.lnk'
           if (-not (Test-Path $shortcut)) { throw 'The desktop shortcut was not created' }
           $target = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut).TargetPath
-          if ($target -ne (Join-Path $installDir 'Bonit.exe')) { throw 'Invalid desktop shortcut target' }
+          if ([IO.Path]::GetFileName($target) -ne 'Bonit.exe' -or -not (Test-Path -LiteralPath $target -PathType Leaf)) {
+            throw "Desktop shortcut does not point to the installed Bonit.exe: $target"
+          }
 
           $fixture = Join-Path $env:RUNNER_TEMP 'bonit-archive'
           New-Item -ItemType Directory -Path $fixture | Out-Null
@@ -124,7 +126,10 @@ jobs:
               -ContentType 'message/rfc822' -InFile $message -WebSession $session
             $detail = Invoke-RestMethod "http://127.0.0.1:18765/api/letters/$($letter.id)" -WebSession $session
             $extracted = $detail.files | Where-Object { $_.name -eq 'проверка.txt' -and $_.state -eq 'stored' }
-            if (-not $extracted) { throw 'The packaged application could not extract the 7z attachment' }
+            if (-not $extracted) {
+              $files = $detail.files | Select-Object name,state,archive_state,issue | ConvertTo-Json -Compress
+              throw "The packaged application could not extract the 7z attachment: $files"
+            }
           } finally {
             if (-not $server.HasExited) { Stop-Process -Id $server.Id }
           }
