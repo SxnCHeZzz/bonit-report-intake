@@ -51,3 +51,7 @@ accounts*.json
 *.idat
 /data/
 /storage/
+/build/
+/dist/
+/Bonit.spec
+/Приём отчётности.app/

@@ -1,0 +1,154 @@
+name: Windows installer
+
+on:
+  push:
+    tags: ['v[0-9]*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13.17'
+          architecture: x64
+      - name: Bundle the application and its dependencies
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m pip install PyInstaller==6.22.3 pypdf==7.2.0
+          $root = Join-Path $env:RUNNER_TEMP 'bonit-vcpkg'
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install 'libarchive[core,bzip2,lz4,lzma,zstd]:x64-windows' "--x-install-root=$root"
+          $native = Join-Path $root 'x64-windows'
+          if (-not (Get-ChildItem "$native\bin\*archive.dll")) { throw 'libarchive DLL is missing' }
+
+          $licenses = Join-Path $env:RUNNER_TEMP 'bonit-licenses'
+          New-Item -ItemType Directory -Path $licenses | Out-Null
+          Get-ChildItem "$native\share" -Directory | ForEach-Object {
+            $copyright = Join-Path $_.FullName 'copyright'
+            if (Test-Path $copyright) { Copy-Item $copyright "$licenses\$($_.Name).txt" }
+          }
+          $pythonLicense = python -c "import sys; from pathlib import Path; print(Path(sys.base_prefix) / 'LICENSE.txt')"
+          Copy-Item $pythonLicense "$licenses\Python.txt"
+
+          python -m PyInstaller --noconfirm --clean --onedir --windowed --name Bonit `
+            --paths . --copy-metadata pypdf `
+            --add-data 'bonit/schema.sql:bonit' --add-data 'bonit/web_static:bonit/web_static' `
+            --add-data "${native}\bin:bonit/native" --add-data "${licenses}:licenses" `
+            packaging/windows/start.py
+      - name: Build the setup program
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $version = '0.0.0'
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            if ($env:GITHUB_REF_NAME -notmatch '^v(\d+\.\d+\.\d+)$') { throw 'Expected a vX.Y.Z tag' }
+            $version = $Matches[1]
+          }
+          $compiler = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+                        "$env:ProgramFiles\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $compiler) { throw 'Inno Setup is missing from the runner' }
+          & $compiler "/DBuildVersion=$version" packaging/windows/installer.iss
+      - name: Verify installation and the desktop shortcut
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $installDir = Join-Path $env:RUNNER_TEMP 'bonit-installed'
+          $setup = Start-Process 'dist\installer\Bonit-Setup-x64.exe' `
+            -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/TASKS=desktopicon', "/DIR=`"$installDir`"") -PassThru -Wait
+          if ($setup.ExitCode -ne 0) { throw "Setup failed with exit code $($setup.ExitCode)" }
+          $desktop = [Environment]::GetFolderPath('DesktopDirectory')
+          $shortcut = Join-Path $desktop 'Приём отчётности.lnk'
+          if (-not (Test-Path $shortcut)) { throw 'The desktop shortcut was not created' }
+          $target = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut).TargetPath
+          if ($target -ne (Join-Path $installDir 'Bonit.exe')) { throw 'Invalid desktop shortcut target' }
+
+          $fixture = Join-Path $env:RUNNER_TEMP 'bonit-archive'
+          New-Item -ItemType Directory -Path $fixture | Out-Null
+          $archive = Join-Path $fixture 'fixture.7z'
+          $message = Join-Path $fixture 'fixture.eml'
+          Set-Content "$fixture\проверка.txt" 'fixture'
+          & "$env:ProgramFiles\7-Zip\7z.exe" a $archive "$fixture\проверка.txt" | Out-Null
+          $payload = [Convert]::ToBase64String([IO.File]::ReadAllBytes($archive), 'InsertLineBreaks')
+          @"
+          From: fixture@example.test
+          Subject: Installer smoke check
+          MIME-Version: 1.0
+          Content-Type: multipart/mixed; boundary="fixture"
+
+          --fixture
+          Content-Type: application/x-7z-compressed; name="fixture.7z"
+          Content-Disposition: attachment; filename="fixture.7z"
+          Content-Transfer-Encoding: base64
+
+          $payload
+          --fixture--
+          "@ | Set-Content $message -Encoding ascii
+
+          $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP 'bonit-smoke-profile'
+          New-Item -ItemType Directory -Force -Path "$env:LOCALAPPDATA\Bonit Workspace" | Out-Null
+          '{"port":18765}' | Set-Content "$env:LOCALAPPDATA\Bonit Workspace\server.json" -Encoding utf8NoBOM
+          $env:BROWSER = 'cmd /c rem %s'
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          $server = Start-Process $target -PassThru
+          try {
+            $health = $null
+            for ($attempt = 0; $attempt -lt 30; $attempt++) {
+              if ($server.HasExited) { throw "Application exited with code $($server.ExitCode)" }
+              try {
+                $health = Invoke-RestMethod 'http://127.0.0.1:18765/api/health' -TimeoutSec 2
+                break
+              } catch {
+                Start-Sleep -Seconds 1
+              }
+            }
+            if ($health.app -ne 'bonit-report-intake') { throw 'The installed application did not start' }
+            foreach ($path in @('/', '/app.css', '/app.js')) {
+              $response = Invoke-WebRequest "http://127.0.0.1:18765$path" -TimeoutSec 5
+              if (-not $response.Content) { throw "Missing web content at $path" }
+            }
+            $headers = @{ 'X-Bonit-Request' = 'workspace' }
+            $login = '{"email":"fixture@example.test","password":"Fixture only 123!","setup":true}'
+            Invoke-RestMethod 'http://127.0.0.1:18765/api/login' -Method Post -Headers $headers `
+              -ContentType 'application/json' -Body $login -SessionVariable session | Out-Null
+            $headers['X-File-Name'] = 'fixture.eml'
+            $letter = Invoke-RestMethod 'http://127.0.0.1:18765/api/eml' -Method Post -Headers $headers `
+              -ContentType 'message/rfc822' -InFile $message -WebSession $session
+            $detail = Invoke-RestMethod "http://127.0.0.1:18765/api/letters/$($letter.id)" -WebSession $session
+            $extracted = $detail.files | Where-Object { $_.name -eq 'проверка.txt' -and $_.state -eq 'stored' }
+            if (-not $extracted) { throw 'The packaged application could not extract the 7z attachment' }
+          } finally {
+            if (-not $server.HasExited) { Stop-Process -Id $server.Id }
+          }
+      - name: Record the installer checksum
+        shell: pwsh
+        run: |
+          $file = Get-Item 'dist\installer\Bonit-Setup-x64.exe'
+          $hash = (Get-FileHash $file -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $($file.Name)" | Set-Content "$($file.FullName).sha256" -Encoding ascii
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/installer/Bonit-Setup-x64.*
+          name: Bonit-Setup-x64
+          if-no-files-found: error
+      - name: Publish the installer
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          gh release create $env:GITHUB_REF_NAME 'dist/installer/Bonit-Setup-x64.exe' `
+            'dist/installer/Bonit-Setup-x64.exe.sha256' --verify-tag `
+            --title "Приём отчётности $env:GITHUB_REF_NAME" `
+            --notes 'Установщик для Windows x64 со встроенным Python. Запуск из меню «Пуск» или с ярлыка на рабочем столе.'
+    permissions:
+      contents: write

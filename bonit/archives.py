@@ -6,7 +6,7 @@ import stat
 import time
 import zipfile
 from contextlib import contextmanager
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
 
 from .filenames import display_name, legacy_name, zip_name
@@ -75,6 +75,10 @@ def zip_entries(path, report):
 def archive_library():
     if os.name == 'nt':
         name = os.environ.get('BONIT_LIBARCHIVE')
+        if not name:
+            native = Path(__file__).with_name('native')
+            name = next((str(path) for path in (native / 'archive.dll', native / 'libarchive.dll')
+                         if path.is_file()), None)
         if not name or not os.path.isabs(name):
             raise ArchiveError('Для RAR/7z на Windows нужен абсолютный путь к libarchive DLL в BONIT_LIBARCHIVE')
     else:
