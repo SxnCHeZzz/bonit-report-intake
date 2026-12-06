@@ -90,7 +90,7 @@ def detail(register, ident):
     result['files'] = []
     for row in files:
         item = {key: row[key] for key in ('id', 'parent_id', 'link_id', 'source', 'name', 'size', 'file_format',
-                'state', 'archive_state', 'kind', 'direction', 'farm', 'qualifier', 'review', 'evidence')}
+                'state', 'archive_state', 'kind', 'direction', 'qualifier', 'review', 'evidence')}
         item['issue'] = row['archive_issue'] or row['issue']
         item['document'] = not (row['archive_state'] or row['source'] == 'original' or row['file_format'] == '.eml')
         item['review_problem'] = register.review_problem(row, mail) if item['document'] else ''
@@ -105,6 +105,8 @@ def detail(register, ident):
 
 
 class OperatorRegister(Register):
+    regional_reports = True
+
     def __init__(self, data, storage, operator, **registry):
         super().__init__(data, storage, **registry)
         self.operator = operator
@@ -673,10 +675,13 @@ class Handler(BaseHTTPRequestHandler):
                 raise LookupError('Файл не найден в этом письме')
             operation = data.get('operation')
             if operation == 'edit':
-                fields = ('kind', 'direction', 'farm', 'qualifier')
-                if data.get('previous') != [row[key] for key in fields]:
+                row = register.file(row['id'])
+                if data.get('previous') != [row['kind'], row['direction']]:
                     raise ValueError('Документ уже изменили. Загрузите актуальную карточку письма.')
-                register.edit(row['id'], *(str(data.get(key, row[key])).strip() for key in fields))
+                kind = str(data.get('kind', row['kind'])).strip()
+                direction = str(data.get('direction', row['direction'])).strip()
+                qualifier = '' if kind == 'Приложение' and row['kind'] != kind else row['qualifier']
+                register.edit(row['id'], kind, direction, row['farm'], qualifier)
                 with register.db:
                     register.db.execute('UPDATE web_letters SET completed=0 WHERE email_id=?', (ident,))
             elif operation == 'accept':

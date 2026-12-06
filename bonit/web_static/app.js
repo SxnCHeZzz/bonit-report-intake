@@ -537,9 +537,8 @@ const actions = {
     formDialog('Классификация документа', `<p class="hint">${esc(file.name)}</p>
       <label class="field">Тип документа<select name="kind" required>${option('', 'Выберите тип', file.kind)}${state.catalog.kinds.map((kind) => option(kind, kind, file.kind)).join('')}</select></label>
       <label class="field">Направление<select name="direction">${['', 'молочный', 'мясной', 'прочее'].map((value) => option(value, value || 'Не указано', file.direction)).join('')}</select></label>
-      ${field('Хозяйство', 'farm', file.farm)}${field('Номер или идентификатор приложения', 'qualifier', file.qualifier)}
       ${file.review_problem ? `<p class="hint">${esc(file.review_problem)}</p>` : ''}`,
-      (data) => mutate('file', { ...data, id, operation: 'edit', previous: [file.kind, file.direction, file.farm, file.qualifier] }, 'Классификация сохранена'));
+      (data) => mutate('file', { ...data, id, operation: 'edit', previous: [file.kind, file.direction] }, 'Классификация сохранена'));
   },
   'file-accept': (id) => mutate('file', { id, operation: 'accept' }, 'Документ принят'),
   'file-retry': (id) => mutate('file', { id, operation: 'retry' }),

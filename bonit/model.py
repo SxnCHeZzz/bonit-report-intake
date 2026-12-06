@@ -64,6 +64,8 @@ def effective_format(name, signature):
 
 
 class Register:
+    regional_reports = False
+
     def __init__(self, data, storage, *, database=None, expected_identity=None):
         self.data = Path(data).resolve()
         self.data.mkdir(parents=True, mode=0o700, exist_ok=True)
@@ -486,8 +488,8 @@ class Register:
               evidence='Решение оператора',review='pending',report_key=NULL WHERE id=?""", (*after, ident))
             self.audit('Исправлена классификация', ident, {'было': before, 'стало': after})
 
-    @staticmethod
-    def review_problem(row, mail):
+    @classmethod
+    def review_problem(cls, row, mail):
         if not mail or not mail['region'] or not mail['period']:
             return 'Укажите регион и отчётный год письма, чтобы принять документ.'
         codes = set(filter(None, mail['region_evidence'].split(', ')))
@@ -497,6 +499,8 @@ class Register:
             return 'Укажите тип документа, чтобы принять его к учёту.'
         if row['kind'] in CORE and not row['direction']:
             return 'Укажите направление отчёта.'
+        if cls.regional_reports:
+            return ''
         keyed_farm = row['kind'] in {'КРС-8', 'КРС-9', 'Зоотехнический отчёт', 'Карточка хозяйства'} or row['kind'].startswith('Селэкс')
         if keyed_farm and not row['farm']:
             return 'Укажите хозяйство.'
@@ -508,6 +512,9 @@ class Register:
         mail = self.detail(row['email_id'])[0]
         if problem := self.review_problem(row, mail):
             raise ValueError(problem)
+        if self.regional_reports:
+            return json.dumps([mail['region'], mail['period'], row['direction'], row['kind'], row['sha256']],
+                              ensure_ascii=False)
         unique = row['id'] if row['kind'] in {'Сопроводительное письмо', 'Дополнительный материал', 'Пояснение',
                                              'Комплект приложений'} else ''
         qualifier, breed = normalized(row['qualifier']), normalized(row['breed'])
@@ -526,6 +533,13 @@ class Register:
             raise ValueError('Принять можно только сохранённый отчётный файл')
         key = self.file_key(row)
         current = self.db.execute("SELECT * FROM files WHERE report_key=? AND review='accepted'", (key,)).fetchone()
+        if self.regional_reports and current is None:
+            # Recognize accepted files saved before the regional workflow used content-based keys.
+            current = self.db.execute("""SELECT f.* FROM files f
+                JOIN emails e ON e.id=f.email_id JOIN emails incoming ON incoming.id=?
+                WHERE f.review='accepted' AND f.sha256=? AND f.kind=? AND f.direction=?
+                  AND e.region=incoming.region AND e.period=incoming.period
+                ORDER BY f.rowid LIMIT 1""", (row['email_id'], row['sha256'], row['kind'], row['direction'])).fetchone()
         if expected_current and (not current or current['id'] != expected_current):
             raise ValueError('Действующая редакция изменилась. Проверьте её перед заменой.')
         if current and current['id'] == ident:
