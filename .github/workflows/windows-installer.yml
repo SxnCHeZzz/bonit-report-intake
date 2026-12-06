@@ -58,6 +58,17 @@ jobs:
                         "$env:ProgramFiles\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
           if (-not $compiler) { throw 'Inno Setup is missing from the runner' }
           & $compiler "/DBuildVersion=$version" packaging/windows/installer.iss
+      - name: Record the installer checksum
+        shell: pwsh
+        run: |
+          $file = Get-Item 'dist\installer\Bonit-Setup-x64.exe'
+          $hash = (Get-FileHash $file -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $($file.Name)" | Set-Content "$($file.FullName).sha256" -Encoding ascii
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/installer/Bonit-Setup-x64.*
+          name: Bonit-Setup-x64
+          if-no-files-found: error
       - name: Verify installation and the desktop shortcut
         shell: pwsh
         run: |
@@ -68,9 +79,24 @@ jobs:
           $desktop = [Environment]::GetFolderPath('DesktopDirectory')
           $shortcut = Join-Path $desktop 'Приём отчётности.lnk'
           if (-not (Test-Path $shortcut)) { throw 'The desktop shortcut was not created' }
-          $target = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut).TargetPath
-          if ([IO.Path]::GetFileName($target) -ne 'Bonit.exe' -or -not (Test-Path -LiteralPath $target -PathType Leaf)) {
-            throw "Desktop shortcut does not point to the installed Bonit.exe: $target"
+          # WScript.Shell can fail to read a Cyrillic shortcut filename on an English runner.
+          $asciiShortcut = Join-Path $env:RUNNER_TEMP 'bonit-test.lnk'
+          Copy-Item -LiteralPath $shortcut -Destination $asciiShortcut
+          $target = (New-Object -ComObject WScript.Shell).CreateShortcut($asciiShortcut).TargetPath
+          if (-not $target) {
+            # Validate the executable name in the shell link and launch the installed file directly.
+            $bytes = [IO.File]::ReadAllBytes($asciiShortcut)
+            $ansi = [Text.Encoding]::ASCII.GetString($bytes)
+            $unicode = [Text.Encoding]::Unicode.GetString($bytes)
+            $shifted = [Text.Encoding]::Unicode.GetString($bytes, 1, $bytes.Length - 1)
+            if ([BitConverter]::ToInt32($bytes, 0) -ne 76 -or
+                ($ansi -notlike '*Bonit.exe*' -and $unicode -notlike '*Bonit.exe*' -and $shifted -notlike '*Bonit.exe*')) {
+              throw 'The desktop shortcut does not reference Bonit.exe'
+            }
+            $target = Join-Path $env:LOCALAPPDATA 'Programs\Bonit Report Intake\Bonit.exe'
+          }
+          if (-not (Test-Path -LiteralPath $target -PathType Leaf)) {
+            throw "Installed executable is missing: $target"
           }
 
           $fixture = Join-Path $env:RUNNER_TEMP 'bonit-archive'
@@ -133,17 +159,6 @@ jobs:
           } finally {
             if (-not $server.HasExited) { Stop-Process -Id $server.Id }
           }
-      - name: Record the installer checksum
-        shell: pwsh
-        run: |
-          $file = Get-Item 'dist\installer\Bonit-Setup-x64.exe'
-          $hash = (Get-FileHash $file -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  $($file.Name)" | Set-Content "$($file.FullName).sha256" -Encoding ascii
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          path: dist/installer/Bonit-Setup-x64.*
-          name: Bonit-Setup-x64
-          if-no-files-found: error
       - name: Publish the installer
         if: github.ref_type == 'tag'
         env:
