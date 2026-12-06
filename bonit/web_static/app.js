@@ -252,6 +252,21 @@ function yearField(saved, fallback) {
     .map((year) => option(year, year, selected)).join('')}</select></label>`;
 }
 
+function mailHistory() {
+  const end = new Date().toLocaleDateString('sv-SE', { timeZone: 'Europe/Moscow' });
+  const firstDay = new Date(end + 'T00:00:00Z');
+  firstDay.setUTCDate(firstDay.getUTCDate() - 29);
+  const start = firstDay.toISOString().slice(0, 10);
+  const form = formDialog('Загрузить письма за период', `
+    <div class="form-grid">
+      <label class="field">Дата начала<input name="start" type="date" value="${start}" required></label>
+      <label class="field">Дата окончания включительно<input name="end" type="date" value="${end}" required></label>
+    </div>
+    <p class="hint">Письма будут загружены из папки, выбранной в настройках. Если включены подпапки, письма из них тоже попадут в загрузку.</p>`,
+    (data) => request('/api/mail-history', data), () => updateMailStatus(true));
+  form.querySelector('[type=submit]').textContent = 'Загрузить письма';
+}
+
 const minuteForm = new Intl.PluralRules('ru');
 
 function frequencyLabel(value) {
@@ -467,7 +482,8 @@ async function updateMailStatus(show = false) {
     running: 'Проверяем почту', done: 'Почта проверена', error: 'Ошибка почты' }[info.state];
   indicator.title = [info.message, ...(info.issues || [])].join('\n');
   $('#check').disabled = info.state === 'running';
-  if (info.state !== state.mailStatus && ['done', 'error'].includes(info.state)) await loadInbox();
+  $('#mail-history').disabled = info.state === 'running';
+  if ((show || info.state !== state.mailStatus) && ['done', 'error'].includes(info.state)) await loadInbox();
   if (show || (state.mailStatus === 'running' && info.state !== 'running')) notice(indicator.title, info.state === 'error');
   state.mailStatus = info.state;
 }
@@ -559,6 +575,13 @@ $('#check').addEventListener('click', async () => {
     setTimeout(() => updateMailStatus(true).catch((error) => notice(error.message, true)), 350);
   } catch (error) { notice(error.message, true); }
 });
+$('#mail-history').addEventListener('click', async () => {
+  try {
+    if (state.mailStatus === 'idle') { await mailConnection(); return; }
+    if (state.mailStatus === 'choose-folder') { await settings(true); return; }
+    mailHistory();
+  } catch (error) { notice(error.message, true); }
+});
 letterPanel.addEventListener('change', (event) => {
   const input = event.target;
   if (input.id === 'informational') {
@@ -628,7 +651,7 @@ async function start() {
   $('#application').hidden = false;
   [state.catalog] = await Promise.all([request('/api/catalog'), loadInbox()]);
   $('#mail-indicator').disabled = !state.catalog.admin;
-  for (const selector of ['#settings', '#import', '#check']) $(selector).hidden = !state.catalog.admin;
+  for (const selector of ['#settings', '#import', '#check', '#mail-history']) $(selector).hidden = !state.catalog.admin;
   await openLetter(visibleLetters()[0]?.id);
   await updateMailStatus();
   setInterval(() => updateMailStatus().catch(() => { $('#mail-indicator').title = 'Сервер недоступен'; }), 3000);

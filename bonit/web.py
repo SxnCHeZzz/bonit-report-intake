@@ -122,6 +122,7 @@ class Workspace(ThreadingHTTPServer):
         self.wake = threading.Event()
         self.secret = ''
         self.mail_revision = 0
+        self.mail_history = None
         self.access = SessionStore(data, accounts)
         self.login_lock = threading.Lock()
         self.login_failures = {}
@@ -163,7 +164,9 @@ class Workspace(ThreadingHTTPServer):
                     secret = self.secret
                     revision = self.mail_revision
             except (OSError, sqlite3.Error):
-                self.mail_status = {'state': 'error', 'message': 'База реестра недоступна. Проверьте подключение диска.'}
+                with self.lock:
+                    self.mail_history = None
+                    self.mail_status = {'state': 'error', 'message': 'База реестра недоступна. Проверьте подключение диска.'}
                 self.wake.wait(20)
                 continue
             if profile['login'] and not secret:
@@ -174,20 +177,31 @@ class Workspace(ThreadingHTTPServer):
                     return
                 if revision != self.mail_revision:
                     continue
+                history = self.mail_history
+                self.mail_history = None
+                if history:
+                    self.wake.clear()
                 if ready:
                     self.mail_cancel.clear()
-                    self.mail_status = {'state': 'running', 'message': 'Проверяем почту…'}
+                    self.mail_status = {'state': 'running', 'message': 'Загружаем письма за выбранный период…'
+                                        if history else 'Проверяем почту…'}
+                elif history:
+                    self.mail_status = {'state': 'error', 'message': 'Подключите почту и выберите папку для загрузки.'}
                 elif profile['login'] and secret:
                     self.mail_status = {'state': 'choose-folder', 'message': 'Выберите папку почты в настройках.'}
                 else:
                     self.mail_status = {'state': 'idle', 'message': 'Подключите почту для приёма новых писем.'}
+            if self.stop.is_set():
+                return
             if ready:
                 profile['period'] = profile['period'] or web_mail.previous_year()
                 try:
-                    count, issues = web_mail.synchronize(profile, secret, self.data, storage, self.lock, self.mail_cancel,
-                                                         database=database, expected_identity=self.registry.identity)
+                    count, issues = web_mail.synchronize(
+                        profile, secret, self.data, storage, self.lock, self.mail_cancel, history=history,
+                        database=database, expected_identity=self.registry.identity)
                     status = {'state': 'error' if issues else 'done',
-                              'message': f'Получено писем: {count}', 'issues': issues[:10]}
+                              'message': (f'Загружено за выбранный период: {count}' if history
+                                          else f'Получено писем: {count}'), 'issues': issues[:10]}
                 except sqlite3.Error:
                     status = {'state': 'error', 'message': 'База реестра недоступна. Проверьте подключение диска.'}
                 except imap.IMAPFailure as error:
@@ -197,6 +211,8 @@ class Workspace(ThreadingHTTPServer):
                 with self.lock:
                     if revision == self.mail_revision:
                         self.mail_status = status
+            if self.stop.is_set():
+                return
             self.wake.wait(profile['minutes'] * 60 if ready and profile['minutes'] else None)
 
     def server_close(self):
@@ -452,8 +468,12 @@ class Handler(BaseHTTPRequestHandler):
         with self.server.lock, self.server.register(self.operator) as register:
             if path == '/api/mail-check':
                 self.require_admin()
-                self.server.wake.set()
+                if self.server.mail_status['state'] != 'running':
+                    self.server.wake.set()
                 response = {'ok': True}
+            elif path == '/api/mail-history':
+                self.require_admin()
+                response = self.load_mail_history(register, data)
             elif path == '/api/mail-disconnect':
                 self.require_admin()
                 response = self.disconnect_mail(register)
@@ -466,6 +486,20 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 raise LookupError('Действие не найдено')
         self.json(response)
+
+    def load_mail_history(self, register, data):
+        history = web_mail.history_period(data.get('start'), data.get('end'))
+        if self.server.mail_status['state'] == 'running':
+            raise ValueError('Дождитесь окончания текущей проверки почты.')
+        profile = web_mail.profile_settings(register)
+        if not profile['login'] or not (self.server.secret or self.server.saved_mail_secret(profile)):
+            raise ValueError('Подключите почту для загрузки писем за период.')
+        if not profile['folder']:
+            raise ValueError('Выберите папку почты в настройках.')
+        self.server.mail_history = history
+        self.server.mail_status = {'state': 'running', 'message': 'Загружаем письма за выбранный период…'}
+        self.server.wake.set()
+        return {'ok': True}
 
     def upload(self, ident, link):
         if not ident:
@@ -578,6 +612,7 @@ class Handler(BaseHTTPRequestHandler):
         profile.pop('mail_saved', None)
         register.save_profile(profile, register.storage, folder_key=profile.get('folder_key', ''))
         self.server.secret = ''
+        self.server.mail_history = None
         self.server.mail_cancel.set()
         self.server.mail_revision += 1
         self.server.mail_status = {'state': 'idle', 'message': 'Почта отключена.'}
