@@ -22,9 +22,7 @@ def previous_year():
 
 def list_folders(profile, secret):
     with imap.connection(profile, secret) as client:
-        status, response = client.list()
-        if status != 'OK':
-            raise RuntimeError('Не удалось получить список папок почты')
+        response = client.list_mailboxes()
     return [{'key': raw.hex(), 'parts': parts, 'selectable': selectable}
             for raw, parts, selectable in imap.folder_entries(response)]
 
@@ -35,9 +33,7 @@ def synchronize(profile, secret, data, storage, lock, stop, **registry):
     imported = 0
     issues = []
     with imap.connection(profile, secret) as client:
-        status, response = client.list()
-        if status != 'OK':
-            raise RuntimeError('Не удалось получить список папок')
+        response = client.list_mailboxes()
         for folder, label in imap.folders(response, profile['folder'], profile['descendants'],
                                           folder_key=profile.get('folder_key', '')):
             if stop.is_set():

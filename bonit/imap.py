@@ -1,14 +1,153 @@
 import base64
+import errno
 import hashlib
 import imaplib
+import logging
 import re
+import socket
 import ssl
 import sys
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
+from secrets import token_hex
+from time import monotonic
 
 from .model import MAX_EMAIL
+
+
+LOG = logging.getLogger('bonit.imap')
+LOG.propagate = False
+LOG.addHandler(logging.NullHandler())
+LOG.setLevel(logging.INFO)
+
+STAGE_LABELS = {'credentials': 'проверка данных входа', 'connect': 'поиск сервера и подключение',
+                'tls_config': 'подготовка проверки сертификата',
+                'tls': 'защищённое соединение', 'greeting': 'ответ сервера IMAP',
+                'login': 'вход в почту', 'list': 'получение списка папок', 'scan': 'проверка папки'}
+ERROR_MESSAGES = {
+    'dns': 'Не удалось найти сервер IMAP. Проверьте его адрес и настройки DNS.',
+    'network': 'Не удалось установить или удержать связь с сервером IMAP. Проверьте сеть, адрес и порт.',
+    'certificate': 'Не удалось подтвердить сертификат сервера IMAP. Проверьте имя сервера, дату и доверенные сертификаты системы.',
+    'tls': 'Не удалось установить защищённое соединение с сервером IMAP. Проверьте адрес и порт SSL/TLS.',
+    'auth': 'Сервер отклонил вход. Проверьте полный адрес почты, пароль приложения и разрешение доступа по IMAP.',
+    'login_disabled': 'Сервер IMAP запретил вход по паролю. Проверьте разрешение на использование паролей приложений.',
+    'imap': 'Служба IMAP недоступна или вернула ошибку',
+    'credentials': 'Проверьте логин и пароль приложения. В данных входа есть неподдерживаемые символы или пустое значение.',
+}
+IMAP_ERRORS = (OSError, EOFError, imaplib.IMAP4.error)
+
+
+class IMAPFailure(RuntimeError):
+    def __init__(self, kind, stage):
+        self.kind = kind
+        self.stage = stage
+        if kind == 'timeout':
+            message = f'Сервер IMAP не ответил вовремя. Этап — {STAGE_LABELS[stage]}.'
+        elif kind == 'imap':
+            message = f'{ERROR_MESSAGES[kind]}. Этап — {STAGE_LABELS[stage]}.'
+        else:
+            message = ERROR_MESSAGES[kind]
+        super().__init__(message)
+
+    @property
+    def retryable(self):
+        return self.kind in {'dns', 'network', 'timeout', 'imap'}
+
+
+@contextmanager
+def diagnostics(data):
+    path = data / 'imap.log'
+    handler = RotatingFileHandler(path, maxBytes=512 * 1024, backupCount=2, encoding='utf-8', delay=True)
+    handler.setFormatter(logging.Formatter('%(asctime)s %(levelname)s %(message)s'))
+    LOG.addHandler(handler)
+    try:
+        yield
+    finally:
+        LOG.removeHandler(handler)
+        handler.close()
+
+
+def failure_kind(error, stage):
+    # imaplib may wrap socket failures in IMAP4.abort. Only classify the underlying exception.
+    if isinstance(error, imaplib.IMAP4.abort) and isinstance(error.__context__, OSError):
+        error = error.__context__
+    if isinstance(error, socket.gaierror):
+        return 'dns'
+    if isinstance(error, TimeoutError) or getattr(error, 'errno', None) == errno.ETIMEDOUT:
+        return 'timeout'
+    if isinstance(error, ssl.SSLCertVerificationError):
+        return 'certificate'
+    if isinstance(error, ssl.SSLError) or stage == 'tls_config':
+        return 'tls'
+    if isinstance(error, OSError):
+        return 'network'
+    if stage == 'login' and isinstance(error, imaplib.IMAP4.error) and not isinstance(error, imaplib.IMAP4.abort):
+        detail = error.args[0] if error.args else ''
+        if isinstance(detail, bytes):
+            detail = detail.decode('ascii', 'replace')
+        # A server reply may contain sensitive text. Keep only the locally defined category.
+        detail = detail.upper()
+        code = detail.partition(']')[0]
+        if detail.startswith('LOGIN COMMAND ERROR:') or code in {'[UNAVAILABLE', '[SERVERBUG', '[CONTACTADMIN', '[LIMIT'}:
+            return 'imap'
+        if code in {'[PRIVACYREQUIRED', '[NOPERM'}:
+            return 'login_disabled'
+        return 'auth'
+    return 'imap'
+
+
+class Attempt:
+    def __init__(self):
+        self.id = token_hex(4)
+
+    @contextmanager
+    def stage(self, stage):
+        start = monotonic()
+        LOG.info('imap=%s stage=%s result=start', self.id, stage)
+        try:
+            yield
+        except IMAPFailure as error:
+            self.failed(error, start)
+            raise
+        except IMAP_ERRORS as error:
+            failure = IMAPFailure(failure_kind(error, stage), stage)
+            self.failed(failure, start)
+            raise failure from None
+        LOG.info('imap=%s stage=%s result=ok duration_ms=%d', self.id, stage, (monotonic() - start) * 1000)
+
+    def failed(self, failure, start):
+        LOG.warning('imap=%s stage=%s result=error category=%s duration_ms=%d',
+                    self.id, failure.stage, failure.kind, (monotonic() - start) * 1000)
+
+
+class IMAPSession(imaplib.IMAP4_SSL):
+    def __init__(self, host, port, context, attempt):
+        self.attempt = attempt
+        super().__init__(host, port, ssl_context=context, timeout=35)
+
+    def _create_socket(self, timeout):
+        self.debug = 0  # imaplib's wire transcript can include the LOGIN command and its arguments.
+        with self.attempt.stage('connect'):
+            sock = super(imaplib.IMAP4_SSL, self)._create_socket(timeout)
+        with self.attempt.stage('tls'):
+            try:
+                return self.ssl_context.wrap_socket(sock, server_hostname=self.host)
+            except BaseException:
+                sock.close()
+                raise
+
+    def _connect(self):
+        with self.attempt.stage('greeting'):
+            super()._connect()
+
+    def list_mailboxes(self):
+        with self.attempt.stage('list'):
+            status, response = self.list()
+            if status != 'OK':
+                raise IMAPFailure('imap', 'list')
+            return response
 
 
 def decode_name(raw):
@@ -70,22 +209,40 @@ def tls_context():
 
 @contextmanager
 def connection(profile, secret):
-    conn = imaplib.IMAP4_SSL(profile['host'], profile['port'], ssl_context=tls_context(), timeout=35)
+    attempt = Attempt()
+    with attempt.stage('credentials'):
+        login = profile['login']
+        # imaplib LOGIN accepts ASCII quoted strings. Reject control characters before serialization.
+        if not login.strip() or not secret.strip() or any(not ' ' <= char <= '~' for char in login + secret):
+            raise IMAPFailure('credentials', 'credentials')
+    with attempt.stage('tls_config'):
+        context = tls_context()
+    conn = IMAPSession(profile['host'], profile['port'], context, attempt)
     try:
-        # ASCII handles ordinary app passwords. Quoting also permits spaces in logins.
-        conn.login(quoted(profile['login'].encode()), secret)
+        with attempt.stage('login'):
+            if 'LOGINDISABLED' in conn.capabilities:
+                raise IMAPFailure('login_disabled', 'login')
+            # Older imaplib versions pass the login verbatim. imaplib quotes the password itself.
+            try:
+                conn.login(quoted(login.encode('ascii')), secret)
+            except imaplib.IMAP4.error as error:
+                if conn.state == 'AUTH':
+                    # Newer Python versions refresh CAPABILITY after LOGIN succeeds.
+                    raise IMAPFailure(failure_kind(error, 'greeting'), 'greeting') from None
+                raise
         yield conn
-    finally:
-        with suppress(imaplib.IMAP4.error, OSError):
+    except BaseException:
+        with suppress(*IMAP_ERRORS):
+            conn.shutdown()
+        raise
+    else:
+        with suppress(*IMAP_ERRORS):
             conn.logout()
 
 
 def check(profile, secret):
     with connection(profile, secret) as client:
-        status, response = client.list()
-        if status != 'OK':
-            raise RuntimeError('Не удалось получить список папок')
-        selected = folders(response, profile['folder'], profile['descendants'])
+        selected = folders(client.list_mailboxes(), profile['folder'], profile['descendants'])
         return [name for _, name in selected]
 
 
@@ -146,10 +303,7 @@ def synchronize(profile, secret, register, progress, stop):
     key = hashlib.sha256(account.encode()).hexdigest()[:20]
     progress(ScanProgress('Подключаемся к почте'))
     with connection(profile, secret) as client:
-        status, response = client.list()
-        if status != 'OK':
-            raise RuntimeError('Не удалось получить список папок')
-        selected = folders(response, profile['folder'], profile['descendants'])
+        selected = folders(client.list_mailboxes(), profile['folder'], profile['descendants'])
 
     received, oversized, pending = 0, 0, []
     inventory = []
@@ -163,9 +317,11 @@ def synchronize(profile, secret, register, progress, stop):
                     epoch, uids = snapshot(client, folder)
                 inventory.append((folder, label, epoch, uids))
                 break
-            except (imaplib.IMAP4.abort, OSError) as exc:
-                if attempt == 2:
+            except (imaplib.IMAP4.abort, OSError, IMAPFailure) as exc:
+                retryable = not isinstance(exc, IMAPFailure) or exc.retryable
+                if attempt == 2 or not retryable:
                     pending.append(f'{label}: не удалось получить список писем ({exc})')
+                    break
                 else:
                     stop.wait(attempt + 1)
             except RuntimeError as exc:
@@ -222,9 +378,11 @@ def synchronize(profile, secret, register, progress, stop):
                         checked += 1
                         send(f'Проверяем · {label}')
                 break
-            except (imaplib.IMAP4.abort, OSError) as exc:
-                if attempt == 2:
+            except (imaplib.IMAP4.abort, OSError, IMAPFailure) as exc:
+                retryable = not isinstance(exc, IMAPFailure) or exc.retryable
+                if attempt == 2 or not retryable:
                     pending.append(f'{label}: {exc}')
+                    break
                 else:
                     send(f'Восстанавливаем соединение · {label}')
                     stop.wait(attempt + 1)

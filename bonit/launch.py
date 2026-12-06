@@ -8,7 +8,7 @@ import webbrowser
 from pathlib import Path
 from urllib.request import HTTPSHandler, build_opener
 
-from .imap import tls_context
+from .imap import diagnostics, tls_context
 from .settings import default_data, process_lock
 from .web import Workspace, workspace_options
 
@@ -49,7 +49,7 @@ def launch(data):
         return
     storage = Path(config['storage']) if config.get('storage') else None
     try:
-        with process_lock(data), Workspace(port, data, storage, **options) as server:
+        with process_lock(data), diagnostics(data), Workspace(port, data, storage, **options) as server:
             if not webbrowser.open(url):
                 alert(f'Сервер запущен. Откройте в браузере {url}')
             server.serve_forever()

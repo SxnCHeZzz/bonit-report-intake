@@ -190,8 +190,10 @@ class Workspace(ThreadingHTTPServer):
                               'message': f'Получено писем: {count}', 'issues': issues[:10]}
                 except sqlite3.Error:
                     status = {'state': 'error', 'message': 'База реестра недоступна. Проверьте подключение диска.'}
+                except imap.IMAPFailure as error:
+                    status = {'state': 'error', 'message': str(error), 'category': error.kind, 'stage': error.stage}
                 except (OSError, RuntimeError, ValueError, imaplib.IMAP4.error):
-                    status = {'state': 'error', 'message': 'Проверьте подключение к почте и пароль приложения.'}
+                    status = {'state': 'error', 'message': 'Не удалось обработать почту. Проверьте папку и хранилище.'}
                 with self.lock:
                     if revision == self.mail_revision:
                         self.mail_status = status
@@ -263,6 +265,11 @@ class Handler(BaseHTTPRequestHandler):
             self.json({'error': str(error)}, 403)
         except LookupError as error:
             self.json({'error': str(error)}, 404)
+        except imap.IMAPFailure as error:
+            status = 400 if error.kind in {'auth', 'credentials', 'login_disabled'} else 502
+            if error.kind == 'timeout':
+                status = 504
+            self.json({'error': str(error), 'category': error.kind, 'stage': error.stage}, status)
         except (ValueError, OSError) as error:
             self.json({'error': str(error)}, 400)
         except sqlite3.Error:
@@ -357,10 +364,7 @@ class Handler(BaseHTTPRequestHandler):
             secret = (secret or self.server.saved_mail_secret(profile)) if profile['login'] else None
             if not secret:
                 raise ValueError('Подключите почту через кнопку в верхней панели.')
-            try:
-                self.json(web_mail.list_folders(profile, secret))
-            except (OSError, RuntimeError, ValueError, imaplib.IMAP4.error) as error:
-                raise ValueError('Не удалось открыть список папок. Проверьте подключение почты.') from error
+            self.json(web_mail.list_folders(profile, secret))
             return
         with self.server.lock, self.server.register(self.operator) as register:
             if path == '/api/inbox':
@@ -539,10 +543,7 @@ class Handler(BaseHTTPRequestHandler):
         secret = secret or self.server.saved_mail_secret(profile)
         if not secret:
             raise ValueError('Введите пароль приложения для IMAP')
-        try:
-            web_mail.list_folders(profile, secret)
-        except (OSError, RuntimeError, ValueError, imaplib.IMAP4.error) as error:
-            raise ValueError('Не удалось подключить почту. Проверьте сервер и пароль приложения.') from error
+        web_mail.list_folders(profile, secret)
         with self.server.lock, self.server.register(self.operator) as register:
             if self.server.mail_status['state'] == 'running' or revision != self.server.mail_revision:
                 raise ValueError('Настройки изменились или идёт проверка почты. Повторите подключение.')
@@ -685,7 +686,7 @@ def main():
     except ValueError as error:
         parser.error(str(error))
     data = args.data.expanduser().resolve()
-    with process_lock(data):
+    with process_lock(data), imap.diagnostics(data):
         with Workspace(args.port, data, args.storage, **options) as server:
             print(f'Приём отчётности: {server.scheme}://{(args.host or [args.bind])[0]}:{server.server_port}', flush=True)
             try:

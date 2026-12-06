@@ -38,10 +38,12 @@ def main():
             return
 
         import tkinter as tk
+        from .imap import diagnostics
         from .ui import Main
-        app = tk.Tk()
-        Main(app, data)
-        app.mainloop()
+        with diagnostics(data):
+            app = tk.Tk()
+            Main(app, data)
+            app.mainloop()
 
 
 if __name__ == '__main__':
