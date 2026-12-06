@@ -38,11 +38,23 @@ def require_same_disk(storage, database):
         raise ValueError('Выберите папку базы на том же диске, где лежат документы')
 
 
+class RegistryUnavailable(OSError):
+    def __init__(self, path):
+        super().__init__(f'База реестра недоступна по сохранённому пути.\n\n{path}\n\n'
+                         'Откройте папку в Проводнике и убедитесь, что файл базы доступен. '
+                         'Если папка находится на сетевом диске, восстановите его подключение.')
+
+
 def read_location(database):
     if not database.is_file():
-        raise OSError('База реестра недоступна. Проверьте подключение диска и повторите запуск.')
-    with closing(sqlite3.connect(database.as_uri() + '?mode=ro', uri=True, timeout=10)) as db:
-        values = dict(db.execute("SELECT key,value FROM metadata WHERE key IN ('uuid','storage')"))
+        raise RegistryUnavailable(database)
+    try:
+        with closing(sqlite3.connect(database.as_uri() + '?mode=ro', uri=True, timeout=10)) as db:
+            values = dict(db.execute("SELECT key,value FROM metadata WHERE key IN ('uuid','storage')"))
+    except sqlite3.OperationalError as error:
+        if (error.sqlite_errorcode & 0xff) != sqlite3.SQLITE_CANTOPEN:
+            raise
+        raise RegistryUnavailable(database) from error
     if not values.get('uuid') or not values.get('storage'):
         raise ValueError('В базе отсутствуют параметры хранилища')
     return values['uuid'], absolute(values['storage'])
@@ -94,8 +106,6 @@ class RegistryLocation:
         if self.pin.is_file():
             info = json.loads(self.pin.read_text(encoding='utf-8'))
             self.database = absolute(info['database'])
-            if not self.database.is_file():
-                raise OSError('База реестра недоступна. Проверьте подключение диска и повторите запуск.')
             self.identity, self.storage = read_location(self.database)
             with ExitStack() as opened, ExitStack() as documents:
                 documents.enter_context(self.lock_storage(self.storage))

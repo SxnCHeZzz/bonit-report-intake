@@ -11,16 +11,18 @@ from urllib.request import HTTPSHandler, build_opener
 from .imap import diagnostics, tls_context
 from .settings import default_data, process_lock
 from .web import Workspace, workspace_options
+from .web_registry import RegistryUnavailable
 
 
-def alert(message):
+def alert(message, *, retry=False):
     if sys.platform == 'darwin':
         script = 'on run argv\n display alert "Приём отчётности" message (item 1 of argv)\nend run'
         subprocess.run(['/usr/bin/osascript', '-e', script, message], check=False)
     elif sys.platform == 'win32':
         import ctypes
 
-        ctypes.windll.user32.MessageBoxW(None, message, 'Приём отчётности', 0x10)
+        flags = 0x35 if retry else 0x10
+        return ctypes.windll.user32.MessageBoxW(None, message, 'Приём отчётности', flags) == 4
     else:
         print(message, file=sys.stderr)
 
@@ -60,10 +62,17 @@ def launch(data):
 
 
 def main():
-    try:
-        launch(default_data().with_name('Bonit Workspace'))
-    except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
-        alert(f'Не удалось открыть приложение.\n\n{error}')
+    data = default_data().with_name('Bonit Workspace')
+    while True:
+        try:
+            launch(data)
+            return
+        except RegistryUnavailable as error:
+            if not alert(str(error), retry=True):
+                return
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
+            alert(f'Не удалось открыть приложение.\n\n{error}')
+            return
 
 
 if __name__ == '__main__':
