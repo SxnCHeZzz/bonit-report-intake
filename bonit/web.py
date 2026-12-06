@@ -1,34 +1,39 @@
 """Local browser workspace backed by the existing Bonit register."""
 
 import argparse
+import csv
 import imaplib
+import io
 import json
 import logging
 import re
 import ssl
 import sqlite3
+import sys
 import tempfile
 import threading
 import time
-from contextlib import closing
+from contextlib import closing, suppress
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
 
 from . import imap, web_mail
+from .appendices import SIGNATURES
 from .archives import MAX_FILE
 from .message import web_link
-from .model import MAX_EMAIL, Register
+from .model import MAX_EMAIL, SOURCE_FOLDERS, Register, attachment_label
 from .regions import REGIONS, region_label
 from .rules import KINDS
 from .settings import default_data, process_lock
 from .web_accounts import SessionStore, load_accounts, make_password_hash
 from .web_credentials import mail_password
-from .web_storage import folder_options
+from .web_storage import choose_windows_folder, folder_options
 from .web_registry import RegistryLocation, default_database
 
 STATIC = Path(__file__).with_name('web_static')
+REPORT_FORMS = ('КРС-3', 'КРС-5', 'КРС-6', *(code for code in SIGNATURES if code not in {'КРС-8', 'КРС-9'}))
 ASSETS = {'/': ('index.html', 'text/html'), '/app.css': ('app.css', 'text/css'),
           '/app.js': ('app.js', 'text/javascript')}
 SCHEMA = '''
@@ -54,6 +59,7 @@ def link_waiting(register, ident):
 
 def letter_summary(register, row):
     result = {key: row[key] for key in ('id', 'subject', 'sender', 'region', 'period', 'received', 'sent', 'registered')}
+    result['subject'] = attachment_label(row['subject'])
     result.update(letter_flags(register, row['id']))
     result['region_name'] = region_label(row['region'])
     return result
@@ -81,6 +87,28 @@ def inbox(register, operator):
     return result
 
 
+def register_csv(register, operator):
+    def cell(value):
+        value = value or ''
+        if value.lstrip(' \t\r\n\ufeff').startswith(('=', '+', '-', '@')):
+            return "'" + value
+        return value
+
+    output = io.StringIO(newline='')
+    writer = csv.writer(output, delimiter=';')
+    writer.writerow(('Регион', 'Отчётный год', 'Дата регистрации', 'Тема письма', 'Отправитель',
+                     'Файл', 'Источник файла', 'Тип документа', 'Путь от папки документов'))
+    rows = register.db.execute("""SELECT e.region, e.period, e.registered, e.subject, e.sender,
+        f.name, f.source, f.kind, f.storage_path FROM emails e LEFT JOIN files f ON f.email_id=e.id
+        ORDER BY e.registered DESC, e.rowid DESC, f.rowid""")
+    for row in rows:
+        if operator.sees(row['region']):
+            writer.writerow(map(cell, (region_label(row['region']) or 'Без региона', row['period'],
+                row['registered'], attachment_label(row['subject']), row['sender'], attachment_label(row['name'] or ''),
+                SOURCE_FOLDERS.get(row['source'], ''), row['kind'], row['storage_path'])))
+    return output.getvalue().encode('utf-8-sig')
+
+
 def detail(register, ident):
     mail, files, links = register.detail(ident)
     if mail is None:
@@ -91,6 +119,7 @@ def detail(register, ident):
     for row in files:
         item = {key: row[key] for key in ('id', 'parent_id', 'link_id', 'source', 'name', 'size', 'file_format',
                 'state', 'archive_state', 'kind', 'direction', 'qualifier', 'review', 'evidence')}
+        item['name'] = attachment_label(row['name'])
         item['issue'] = row['archive_issue'] or row['issue']
         item['document'] = not (row['archive_state'] or row['source'] == 'original' or row['file_format'] == '.eml')
         item['review_problem'] = register.review_problem(row, mail) if item['document'] else ''
@@ -98,8 +127,11 @@ def detail(register, ident):
     result['links'] = []
     for row in links:
         confirmed = register.db.execute('SELECT 1 FROM web_link_confirmations WHERE link_id=?', (row['id'],)).fetchone()
+        waiver = register.db.execute('SELECT reason FROM web_link_waivers WHERE link_id=?', (row['id'],)).fetchone()
         item = {key: row[key] for key in ('id', 'name', 'domain', 'status')}
-        item.update(url=row['url'] if web_link(row['url']) else '', confirmed=bool(confirmed))
+        item['name'] = attachment_label(row['name'])
+        item.update(url=row['url'] if web_link(row['url']) else '', confirmed=bool(confirmed),
+                    unavailable_reason=waiver['reason'] if waiver else '')
         result['links'].append(item)
     return result
 
@@ -150,7 +182,8 @@ class Workspace(ThreadingHTTPServer):
         return self.registry.storage
 
     def register(self, operator=None):
-        options = {'database': self.registry.database, 'expected_identity': self.registry.identity}
+        options = {'database': self.registry.database, 'expected_identity': self.registry.identity,
+                   'regional_storage': True}
         instance = (OperatorRegister(self.data, self.storage, operator, **options)
                     if operator else Register(self.data, self.storage, **options))
         return closing(instance)
@@ -160,6 +193,8 @@ class Workspace(ThreadingHTTPServer):
             self.wake.clear()
             try:
                 with self.lock, self.register() as register:
+                    with suppress(OSError, ValueError):
+                        register.cleanup_retired_storage()
                     profile = web_mail.profile_settings(register)
                     storage = self.storage
                     database = self.registry.database
@@ -200,7 +235,7 @@ class Workspace(ThreadingHTTPServer):
                 try:
                     count, issues = web_mail.synchronize(
                         profile, secret, self.data, storage, self.lock, self.mail_cancel, history=history,
-                        database=database, expected_identity=self.registry.identity)
+                        database=database, expected_identity=self.registry.identity, regional_storage=True)
                     status = {'state': 'error' if issues else 'done',
                               'message': (f'Загружено за выбранный период: {count}' if history
                                           else f'Получено писем: {count}'), 'issues': issues[:10]}
@@ -358,6 +393,9 @@ class Handler(BaseHTTPRequestHandler):
         if not mail or not self.operator.sees(mail['region']):
             raise LookupError('Письмо не найдено')
 
+    def native_folder_picker(self):
+        return sys.platform == 'win32' and self.server.server_address[0] == '127.0.0.1'
+
     def get(self, path):
         if path == '/api/health':
             self.json({'app': 'bonit-report-intake'})
@@ -387,8 +425,13 @@ class Handler(BaseHTTPRequestHandler):
         with self.server.lock, self.server.register(self.operator) as register:
             if path == '/api/inbox':
                 response = inbox(register, self.operator)
+            elif path == '/api/register.csv':
+                self.reply(register_csv(register, self.operator), 'text/csv; charset=utf-8',
+                           disposition='attachment; filename="register.csv"')
+                return
             elif path == '/api/catalog':
-                response = {'kinds': KINDS, 'regions': {code: name for code, name in REGIONS.items()
+                response = {'kinds': KINDS, 'report_forms': REPORT_FORMS,
+                            'regions': {code: name for code, name in REGIONS.items()
                             if self.operator.sees(code)}, 'admin': self.operator.admin,
                             'default_period': web_mail.previous_year()}
             elif path == '/api/settings':
@@ -396,6 +439,7 @@ class Handler(BaseHTTPRequestHandler):
                 profile = web_mail.profile_settings(register)
                 response = {key: profile.get(key, '') for key in ('folder', 'folder_key', 'descendants', 'minutes', 'period')}
                 response.update(default_period=web_mail.previous_year(), storage=str(register.storage),
+                                native_folder_picker=self.native_folder_picker(),
                                 storage_error=register.storage_error, database=str(self.server.registry.database.parent),
                                 database_default=self.server.registry.database == default_database(register.storage))
             elif path == '/api/mail-connection':
@@ -465,6 +509,11 @@ class Handler(BaseHTTPRequestHandler):
             value = data.get('path', '')
             if not isinstance(value, str) or '\x00' in value:
                 raise ValueError('Введите путь к папке на сервере')
+            if data.get('native') is True:
+                if not self.native_folder_picker():
+                    raise ValueError('Выбор папки Windows доступен на компьютере приложения')
+                self.json({'selected': choose_windows_folder(value)})
+                return
             self.json(folder_options(value, self.server.storage))
             return
         with self.server.lock, self.server.register(self.operator) as register:
@@ -523,6 +572,10 @@ class Handler(BaseHTTPRequestHandler):
             with self.server.lock, self.server.register(self.operator) as register:
                 if ident:
                     self.require_letter(register, ident)
+                    if link is not None and not register.db.execute(
+                        "SELECT 1 FROM links WHERE id=? AND email_id=? AND status<>'ignored'", (link, ident)
+                    ).fetchone():
+                        raise ValueError('Эта ссылка закрыта или принадлежит другому письму')
                     file_id = register.add_manual(ident, path, link, name=original)
                     with register.db:
                         register.db.execute('UPDATE web_letters SET completed=0 WHERE email_id=?', (ident,))
@@ -657,6 +710,33 @@ class Handler(BaseHTTPRequestHandler):
             link = next((row for row in letter['links'] if row['id'] == data.get('id')), None)
             if not link:
                 raise LookupError('Ссылка не найдена в этом письме')
+            operation = data.get('operation', 'confirm')
+            if link['confirmed'] and operation == 'confirm':
+                return response
+            if link['status'] == 'ignored' or link['confirmed']:
+                raise ValueError('Эта ссылка уже закрыта')
+            if operation == 'attach':
+                file = next((row for row in letter['files'] if row['id'] == data.get('file')
+                             and row['source'] == 'manual' and row['state'] == 'stored'
+                             and row['link_id'] is None), None)
+                if not file:
+                    raise ValueError('Выберите сохранённый файл, добавленный в это письмо')
+                with register.db:
+                    register.db.execute('UPDATE files SET link_id=? WHERE id=?', (link['id'], file['id']))
+                    register.db.execute("UPDATE links SET status='added' WHERE id=?", (link['id'],))
+                    register.audit('Файл связан с облачной ссылкой', file['id'], {'ссылка': link['id']})
+                return response
+            if operation == 'unavailable':
+                reason = data.get('reason')
+                if not isinstance(reason, str) or not 1 <= len(reason.strip()) <= 500:
+                    raise ValueError('Укажите причину недоступности ссылки, до 500 символов')
+                with register.db:
+                    register.db.execute("UPDATE links SET status='ignored' WHERE id=?", (link['id'],))
+                    register.db.execute('INSERT INTO web_link_waivers VALUES (?,?)', (link['id'], reason.strip()))
+                    register.audit('Ссылка отмечена недоступной', str(link['id']), {'причина': reason.strip()})
+                return response
+            if operation != 'confirm':
+                raise ValueError('Неизвестное действие со ссылкой')
             if not any(row['link_id'] == link['id'] and row['state'] == 'stored' for row in letter['files']):
                 raise ValueError('Добавьте и сохраните скачанные файлы перед подтверждением')
             with register.db:
@@ -676,11 +756,19 @@ class Handler(BaseHTTPRequestHandler):
             operation = data.get('operation')
             if operation == 'edit':
                 row = register.file(row['id'])
-                if data.get('previous') != [row['kind'], row['direction']]:
+                previous = [row['kind'], row['direction'], row['qualifier']]
+                if data.get('previous') not in (previous, previous[:2]):
                     raise ValueError('Документ уже изменили. Загрузите актуальную карточку письма.')
                 kind = str(data.get('kind', row['kind'])).strip()
                 direction = str(data.get('direction', row['direction'])).strip()
                 qualifier = '' if kind == 'Приложение' and row['kind'] != kind else row['qualifier']
+                if kind == 'Приложение' and qualifier in REPORT_FORMS:
+                    qualifier = ''
+                if kind.startswith('form:'):
+                    qualifier = kind[5:]
+                    if qualifier not in REPORT_FORMS:
+                        raise ValueError('Выберите форму из списка')
+                    kind = 'Приложение'
                 register.edit(row['id'], kind, direction, row['farm'], qualifier)
                 with register.db:
                     register.db.execute('UPDATE web_letters SET completed=0 WHERE email_id=?', (ident,))

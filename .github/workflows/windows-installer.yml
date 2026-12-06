@@ -156,6 +156,13 @@ jobs:
               $files = $detail.files | Select-Object name,state,archive_state,issue | ConvertTo-Json -Compress
               throw "The packaged application could not extract the 7z attachment: $files"
             }
+            $region = @{ region = '13'; period = '2025'; previous = @($detail.region, $detail.period) } | ConvertTo-Json
+            Invoke-RestMethod "http://127.0.0.1:18765/api/letters/$($letter.id)/region" -Method Post `
+              -Headers $headers -ContentType 'application/json' -Body $region -WebSession $session | Out-Null
+            $export = Invoke-WebRequest 'http://127.0.0.1:18765/api/register.csv' -WebSession $session
+            if ($export.Content -notlike '*13 — Мордовия*' -or $export.Content -notlike '*Из архивов/проверка.txt*') {
+              throw 'The packaged application did not export the regional storage paths'
+            }
           } finally {
             if (-not $server.HasExited) { Stop-Process -Id $server.Id }
           }

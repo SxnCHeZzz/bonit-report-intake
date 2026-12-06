@@ -9,11 +9,17 @@ CREATE TABLE IF NOT EXISTS emails (
     region_evidence TEXT NOT NULL DEFAULT '', parsed INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS email_hash ON emails(raw_hash);
+CREATE TABLE IF NOT EXISTS letter_folders (
+    email_id TEXT PRIMARY KEY REFERENCES emails(id), name TEXT NOT NULL, name_key TEXT NOT NULL UNIQUE
+);
 CREATE TABLE IF NOT EXISTS links (
     id INTEGER PRIMARY KEY, email_id TEXT NOT NULL REFERENCES emails(id),
     url TEXT NOT NULL, domain TEXT NOT NULL, name TEXT NOT NULL, size INTEGER,
     status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','added','ignored')),
     UNIQUE(email_id, url)
+);
+CREATE TABLE IF NOT EXISTS web_link_waivers (
+    link_id INTEGER PRIMARY KEY REFERENCES links(id), reason TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS files (
     id TEXT PRIMARY KEY, email_id TEXT NOT NULL REFERENCES emails(id),
@@ -29,6 +35,9 @@ CREATE TABLE IF NOT EXISTS files (
 );
 CREATE INDEX IF NOT EXISTS file_hash ON files(sha256, size);
 CREATE INDEX IF NOT EXISTS file_parent ON files(parent_id);
+CREATE TABLE IF NOT EXISTS retired_storage_paths (
+    path TEXT PRIMARY KEY, file_id TEXT NOT NULL REFERENCES files(id)
+);
 CREATE UNIQUE INDEX IF NOT EXISTS accepted_key ON files(report_key) WHERE review = 'accepted';
 CREATE TABLE IF NOT EXISTS audit (
     id INTEGER PRIMARY KEY, created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,

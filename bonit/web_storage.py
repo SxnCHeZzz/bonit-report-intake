@@ -5,6 +5,33 @@ import os
 import string
 import sys
 from pathlib import Path
+from threading import Lock
+
+
+_dialog_lock = Lock()
+
+
+def choose_windows_folder(value):
+    import tkinter as tk
+    from tkinter import filedialog
+
+    if not _dialog_lock.acquire(blocking=False):
+        raise ValueError('Окно выбора папки уже открыто в Windows')
+    try:
+        root = tk.Tk()
+        try:
+            root.withdraw()
+            root.attributes('-topmost', True)
+            path = Path(value).expanduser() if value else None
+            options = {'initialdir': str(path)} if path and path.is_absolute() and path.is_dir() else {}
+            return filedialog.askdirectory(parent=root, title='Выберите папку хранилища',
+                                           mustexist=True, **options)
+        finally:
+            root.destroy()
+    except tk.TclError as exc:
+        raise ValueError('Windows не открыла окно выбора папки') from exc
+    finally:
+        _dialog_lock.release()
 
 
 def server_roots(storage):

@@ -8,7 +8,7 @@ import sqlite3
 import tempfile
 import uuid
 import zipfile
-from contextlib import closing
+from contextlib import closing, suppress
 from datetime import datetime
 from pathlib import Path
 
@@ -17,6 +17,7 @@ from .archives import ARCHIVES, CHUNK, MAX_DEPTH, MAX_FILE, ArchiveError, Budget
 from .filenames import display_name
 from .message import parse_email
 from .publication import publish_exclusive
+from .regions import region_label
 from .rules import KINDS, REQUIRED, classify, normalized, reporting_period, suggested_region
 
 
@@ -30,6 +31,8 @@ DANGEROUS = {
 }
 CORE = {'База Бонмилк', 'Региональный свод', 'Справка о БД', 'Коды районов',
         'Коды хозяйств', 'Коды районов и хозяйств'}
+SOURCE_FOLDERS = {'original': 'Письмо', 'attachments': 'Вложения', 'manual': 'Добавленные файлы',
+                  'extracted': 'Из архивов'}
 
 
 def digest(path):
@@ -43,6 +46,23 @@ def safe_name(name):
     stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', stem).strip(' .')[:65] or 'файл'
     suffix = suffix if re.fullmatch(r'\.[A-Za-z0-9]{1,9}', suffix) else ''
     return f'{stem}{suffix.lower()}'
+
+
+def attachment_label(name):
+    match = re.fullmatch(r'cloud attachment(\.[A-Za-z0-9]+)?', name, re.I)
+    return 'Облачное вложение' + (match[1] or '') if match else name
+
+
+def available_name(name, taken):
+    stem, suffix = os.path.splitext(name)
+    if re.fullmatch(r'(?i)CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³]', stem.split('.')[0]):
+        stem = '_' + stem
+    result = stem + suffix
+    number = 2
+    while taken(result):
+        result = f'{stem} ({number}){suffix}'
+        number += 1
+    return result
 
 
 def effective_format(name, signature):
@@ -66,12 +86,13 @@ def effective_format(name, signature):
 class Register:
     regional_reports = False
 
-    def __init__(self, data, storage, *, database=None, expected_identity=None):
+    def __init__(self, data, storage, *, database=None, expected_identity=None, regional_storage=False):
         self.data = Path(data).resolve()
         self.data.mkdir(parents=True, mode=0o700, exist_ok=True)
         self.stage = self.data / 'ожидающие-и-резервные-копии'
         self.stage.mkdir(mode=0o700, exist_ok=True)
         self.storage = Path(storage).absolute()
+        self.regional_storage = regional_storage
         if database is None:
             self.db = sqlite3.connect(self.data / 'register.sqlite3', timeout=10)
             self.db.execute('PRAGMA journal_mode=WAL')
@@ -151,16 +172,42 @@ class Register:
                         (event, ident, json.dumps(payload, ensure_ascii=False)))
 
     def file_path(self, row):
+        return self.checked_storage_path(row['storage_path'])
+
+    def checked_storage_path(self, relative_path):
         root = self.storage.resolve()
-        dest = self.storage / row['storage_path']
+        dest = self.storage / relative_path
         if not dest.resolve().is_relative_to(root):
             raise ValueError('Путь указывает за пределы хранилища')
         current = self.storage
-        for part in Path(row['storage_path']).parts:
+        for part in Path(relative_path).parts:
             current = current / part
             if current.is_symlink() or getattr(current, 'is_junction', lambda: False)():
                 raise ValueError('Путь хранения содержит ссылку или перенаправление')
         return dest
+
+    def letter_directory(self, letter, region):
+        folder = safe_name(region_label(region)) if region else 'Без региона'
+        date = letter['registered'][:10]
+        with self.db:
+            found = self.db.execute('SELECT name FROM letter_folders WHERE email_id=?', (letter['id'],)).fetchone()
+            if found:
+                name = found['name']
+            else:
+                subject = attachment_label(letter['subject']) or 'Без темы'
+                base = f"{date} — {safe_name(subject).rstrip('.')}"
+                name = available_name(base, lambda value: self.db.execute(
+                    'SELECT 1 FROM letter_folders WHERE name_key=?', (value.casefold(),)).fetchone())
+                self.db.execute('INSERT INTO letter_folders VALUES (?,?,?)',
+                                (letter['id'], name, name.casefold()))
+        return f'{folder}/{name}'
+
+    @staticmethod
+    def regional_file_path(directory, source, name, occupied):
+        folder = f'{directory}/{SOURCE_FOLDERS[source]}'
+        filename = 'Исходное письмо.eml' if source == 'original' else safe_name(attachment_label(name))
+        leaf = available_name(filename, lambda value: f'{folder}/{value}'.casefold() in occupied)
+        return f'{folder}/{leaf}'
 
     def file(self, ident):
         row = self.db.execute('SELECT * FROM files WHERE id=?', (ident,)).fetchone()
@@ -219,9 +266,16 @@ class Register:
             farm_status = status[1].upper() if status else ''
         if source == 'original':
             kind, direction, farm, qualifier, evidence = '', '', '', '', 'Оригинал письма'
-        letter = self.db.execute('SELECT registered FROM emails WHERE id=?', (email_id,)).fetchone()
-        date = letter['registered'][:7].replace('-', '/')
-        path = f'{date}/{email_id}/{source}/{ident[:16]}-{safe_name(name)}'
+        letter = self.db.execute('SELECT id, registered, region, subject FROM emails WHERE id=?',
+                                 (email_id,)).fetchone()
+        if self.regional_storage:
+            directory = self.letter_directory(letter, letter['region'])
+            occupied = {row['storage_path'].casefold() for row in self.db.execute(
+                'SELECT storage_path FROM files WHERE email_id=?', (email_id,))}
+            path = self.regional_file_path(directory, source, name, occupied)
+        else:
+            date = letter['registered'][:7].replace('-', '/')
+            path = f'{date}/{email_id}/{source}/{ident[:16]}-{safe_name(name)}'
         with self.db:
             self.db.execute(
                 """INSERT INTO files(id,email_id,parent_id,link_id,origin,source,name,relative_name,
@@ -279,18 +333,86 @@ class Register:
                 if not stage.is_file() or stage.is_symlink() or digest(stage) != row['sha256']:
                     self.set_state(ident, 'missing', 'Нет проверенной локальной копии')
                     return
-                final.parent.mkdir(parents=True, exist_ok=True)
-                scratch = final.with_name(f'.part-{ident}-{uuid.uuid4().hex}')
-                with stage.open('rb') as source, scratch.open('xb') as target:
-                    shutil.copyfileobj(source, target, CHUNK)
-                    target.flush()
-                    os.fsync(target.fileno())
-                if digest(scratch) != row['sha256']:
-                    raise ValueError('Контрольная сумма сетевой копии отличается')
-                publish_exclusive(scratch, final)
+                self.copy_to_storage(stage, final, row)
             self.set_state(ident, 'stored', '')
         except (OSError, ValueError) as exc:
             self.set_state(ident, 'unavailable' if row['state'] == 'stored' else 'pending', str(exc))
+
+    @staticmethod
+    def copy_to_storage(source, final, row):
+        final.parent.mkdir(parents=True, exist_ok=True)
+        scratch = final.with_name(f".part-{row['id']}-{uuid.uuid4().hex}")
+        try:
+            with source.open('rb') as reader, scratch.open('xb') as writer:
+                shutil.copyfileobj(reader, writer, CHUNK)
+                writer.flush()
+                os.fsync(writer.fileno())
+            if digest(scratch) != row['sha256']:
+                raise ValueError('Контрольная сумма сетевой копии отличается')
+            publish_exclusive(scratch, final)
+        finally:
+            with suppress(OSError):
+                scratch.unlink(missing_ok=True)
+
+    def cleanup_retired_storage(self):
+        rows = self.db.execute("""SELECT r.path, f.* FROM retired_storage_paths r
+            JOIN files f ON f.id=r.file_id""").fetchall()
+        if not rows:
+            return
+        self.verify_storage()
+        for row in rows:
+            try:
+                old = self.checked_storage_path(row['path'])
+                if row['path'] != row['storage_path'] and old.exists() and digest(old) == row['sha256']:
+                    current = self.file_path(row)
+                    if not current.is_file() or digest(current) != row['sha256']:
+                        continue
+                    old.unlink()
+                    for directory in old.parents:
+                        if directory == self.storage:
+                            break
+                        try:
+                            directory.rmdir()
+                        except OSError:
+                            break
+                with self.db:
+                    self.db.execute('DELETE FROM retired_storage_paths WHERE path=?', (row['path'],))
+            except (OSError, ValueError):
+                continue
+
+    def prepare_regional_move(self, letter, files, region):
+        directory = self.letter_directory(letter, region)
+        # Preserve paths already in the current layout when older files share a name.
+        occupied = {row['storage_path'].casefold() for row in files
+                    if row['storage_path'].startswith(f'{directory}/')}
+        changes = []
+        for row in files:
+            if not row['storage_path'].startswith(f'{directory}/'):
+                path = self.regional_file_path(directory, row['source'], row['name'], occupied)
+                occupied.add(path.casefold())
+                changes.append((row, path))
+        if not changes:
+            return changes
+        self.verify_storage()
+        # Until the database switches paths, the old location remains authoritative.
+        with self.db:
+            self.db.executemany('INSERT OR IGNORE INTO retired_storage_paths VALUES (?,?)',
+                                ((path, row['id']) for row, path in changes))
+        try:
+            for row, path in changes:
+                source, destination = self.file_path(row), self.checked_storage_path(path)
+                if destination.exists():
+                    if not destination.is_file() or digest(destination) != row['sha256']:
+                        raise ValueError(f"В папке региона уже есть другой файл «{row['name']}».")
+                elif source.is_file():
+                    self.copy_to_storage(source, destination, row)
+                elif row['state'] == 'stored':
+                    raise ValueError(f"Не найден сохранённый файл «{row['name']}».")
+        except (OSError, ValueError):
+            with suppress(OSError, ValueError):
+                self.cleanup_retired_storage()
+            raise
+        return changes
 
     def set_state(self, ident, state, issue):
         with self.db:
@@ -298,6 +420,13 @@ class Register:
             if state == 'stored':
                 self.db.execute("""UPDATE links SET status='added' WHERE status='pending' AND id=
                     (SELECT link_id FROM files WHERE id=?)""", (ident,))
+
+    def store_regional_paths(self, moves):
+        for file, path in moves:
+            self.db.execute('UPDATE files SET storage_path=? WHERE id=?', (path, file['id']))
+            self.db.execute('DELETE FROM retired_storage_paths WHERE path=?', (path,))
+            self.db.execute('INSERT OR IGNORE INTO retired_storage_paths VALUES (?,?)',
+                            (file['storage_path'], file['id']))
 
     def ingest(self, raw, origin, region='', received='', period=''):
         if len(raw) > MAX_EMAIL:
@@ -369,6 +498,12 @@ class Register:
                 region=CASE WHEN region='' AND region_confirmed=0 THEN ? ELSE region END WHERE id=?
                 AND (region_evidence<>? OR (region='' AND region_confirmed=0 AND ?<>''))""",
                 (evidence, region, ident, evidence, region))
+        if self.regional_storage and region and not mail['region'] and not mail['region_confirmed']:
+            with suppress(OSError, ValueError):
+                moves = self.prepare_regional_move(mail, files, region)
+                with self.db:
+                    self.store_regional_paths(moves)
+                self.cleanup_retired_storage()
 
     def refresh_regions(self):
         if self.db.execute("SELECT 1 FROM metadata WHERE key='region_rules_v2'").fetchone():
@@ -462,15 +597,20 @@ class Register:
             raise ValueError('Введите двух- или трёхзначный код региона')
         if period and not re.fullmatch(r'20\d\d', period):
             raise ValueError('Введите отчётный год')
-        row = self.detail(ident)[0]
+        row, files, _ = self.detail(ident)
         changed = (row['region'], row['period']) != (region, period)
+        moves = self.prepare_regional_move(row, files, region) if self.regional_storage else []
         with self.db:
+            self.store_regional_paths(moves)
             self.db.execute('UPDATE emails SET region=?,period=?,region_confirmed=1 WHERE id=?', (region, period, ident))
             if changed:
                 self.db.execute("""UPDATE files SET review='pending', report_key=NULL
                                  WHERE email_id=? AND review='accepted'""", (ident,))
             self.audit('Подтверждён регион и период письма', ident,
                        {'было': [row['region'], row['period']], 'стало': [region, period]})
+        if self.regional_storage:
+            with suppress(OSError, ValueError):
+                self.cleanup_retired_storage()
 
     def edit(self, ident, kind, direction, farm, qualifier, *, breed=None, farm_status=None):
         file = self.file(ident)

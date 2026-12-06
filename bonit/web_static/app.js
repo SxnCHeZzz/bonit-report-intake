@@ -132,13 +132,15 @@ async function openLetter(id, reveal = false, preserve = false) {
 function linkRow(link, files) {
   const attached = files.filter((file) => file.link_id === link.id);
   const isDone = link.confirmed || link.status === 'ignored';
-  const summary = isDone ? (link.confirmed ? 'Загрузка подтверждена' : 'Ссылка закрыта')
+  const summary = isDone ? (link.confirmed ? 'Загрузка подтверждена' : ['Ссылка недоступна', link.unavailable_reason].filter(Boolean).join(' — '))
     : attached.length ? `Добавлено: ${attached.length}. Подтвердите, когда загрузите всё.` : 'Скачайте файлы и добавьте их к письму';
-  return `<div class="cloud-row" data-drop="${link.id}">
+  return `<div class="cloud-row" ${link.status === 'ignored' ? '' : `data-drop="${link.id}"`}>
     <div class="object"><span class="object-mark" aria-hidden="true">↗</span><div class="object-copy"><strong>${esc(link.name || link.domain)}</strong><small>${link.name && link.name !== link.domain ? `${esc(link.domain)} · ` : ''}${esc(summary)}</small></div></div>
     <div class="inline-actions">
       ${link.url ? `<a class="button quiet" target="_blank" rel="noopener noreferrer" href="${esc(link.url)}">Открыть ссылку ↗</a>` : ''}
       ${link.status !== 'ignored' ? button('Приложить скачанное', 'upload', 'secondary', link.id) : ''}
+      ${!isDone && files.some((file) => file.source === 'manual' && file.state === 'stored' && file.link_id == null) ? button('Связать добавленный файл', 'link-attach', 'quiet', link.id) : ''}
+      ${!isDone ? button('Ссылка недоступна', 'link-unavailable', 'quiet', link.id) : ''}
       ${!isDone && attached.some((file) => file.state === 'stored') ? button('Подтвердить загрузку', 'link', 'primary', link.id) : ''}
     </div></div>`;
 }
@@ -196,12 +198,20 @@ function renderLetter(preserve = false) {
   for (const id of state.selected) {
     if (!files.some((file) => file.id === id && file.review === 'pending' && file.state === 'stored')) state.selected.delete(id);
   }
-  const problems = row.files.some((file) => file.state !== 'stored' || ['pending', 'issues'].includes(file.archive_state));
-  const hasOpenLinks = row.links.some((link) => !link.confirmed && link.status !== 'ignored');
-  const hasPending = !row.informational && files.some((file) => file.document && file.review === 'pending');
   const needsRegion = !row.region || !row.region_confirmed;
-  const reason = needsRegion ? 'Подтвердите регион письма' : hasOpenLinks ? 'Подтвердите загрузку по ссылкам'
-    : problems ? 'Устраните ошибки обработки файлов' : hasPending ? 'Проверьте документы письма' : '';
+  const blockers = [];
+  if (!row.parsed) blockers.push('Письмо пока разобрано не полностью');
+  if (needsRegion) blockers.push('Подтвердите регион письма');
+  for (const link of row.links) {
+    if (!link.confirmed && link.status !== 'ignored') blockers.push(`Подтвердите получение по ссылке «${link.name || link.domain}»`);
+  }
+  for (const file of row.files) {
+    if (file.state !== 'stored' || ['pending', 'issues'].includes(file.archive_state)) {
+      blockers.push(`${file.name} — ${file.issue || (file.state === 'stored' ? 'Архив не обработан' : 'Файл не сохранён')}`);
+    } else if (!row.informational && file.document && file.review === 'pending') {
+      blockers.push(`${file.name} — ${file.review_problem || 'Примите документ'}`);
+    }
+  }
   const batch = state.selected.size ? button(`Принять выбранные (${state.selected.size})`, 'batch', 'primary') : '';
   letterPanel.innerHTML = `<header class="card-header">
     <div class="card-top"><button class="button quiet back" type="button" data-action="back">‹ К письмам</button>${pill(status.status_name || 'Письмо', status.status || '')}</div>
@@ -216,7 +226,7 @@ function renderLetter(preserve = false) {
       ${files.length ? fileTree(files, expanded) : '<p class="hint">В письме пока нет файлов.</p>'}
     </section>
     <div class="footer"><label class="check-label"><input id="informational" type="checkbox" ${row.informational ? 'checked' : ''}> Информационное письмо</label>
-      <div>${row.completed ? pill('Обработано', 'done') : `<button class="button primary" type="button" data-action="complete" ${reason || !row.parsed ? 'disabled' : ''}>Завершить обработку</button>`}${reason && !row.completed ? `<p class="hint">${esc(reason)}</p>` : ''}</div>
+      <div>${row.completed ? pill('Обработано', 'done') : `<button class="button primary" type="button" data-action="complete" ${blockers.length ? 'disabled' : ''}>Завершить обработку</button>`}${blockers.length && !row.completed ? `<ul class="hint">${blockers.map((item) => `<li>${esc(item)}</li>`).join('')}</ul>` : ''}</div>
     </div>
   </div>`;
 }
@@ -279,7 +289,7 @@ function frequencyLabel(value) {
 async function settings(showMailFolders = false) {
   const config = await request('/api/settings');
   const slots = [...new Set([0, 5, 10, 15, 30, 60, Number(config.minutes)])].sort((a, b) => a - b);
-  const form = formDialog('Настройки', `<h3>Хранилище</h3>
+  const form = formDialog('Настройки', `<input type="hidden" name="native_folder_picker" value="${config.native_folder_picker ? 'yes' : ''}"><h3>Хранилище</h3>
     <div class="storage-field">${field('Папка документов', 'storage', config.storage)}${button('Выбрать папку…', 'folder-open', 'secondary', 'storage')}</div>
     <div class="storage-field">${field('Папка базы данных', 'database', config.database_default ? '' : config.database)}${button('Выбрать папку базы…', 'folder-open', 'secondary', 'database')}</div>
     <p class="hint">База и документы хранятся на одном диске. Если оставить папку базы пустой, приложение разместит её внутри папки документов.</p>
@@ -489,9 +499,19 @@ async function updateMailStatus(show = false) {
 }
 
 const actions = {
-  'folder-open': (name) => {
+  'folder-open': async (name) => {
     const form = $('#dialog form');
-    openFolder(form.elements[name].value.trim() || form.elements.storage.value.trim(), name);
+    const path = form.elements[name].value.trim() || form.elements.storage.value.trim();
+    if (form.elements.native_folder_picker.value) {
+      try {
+        const {selected} = await request('/api/storage-folders', {path, native: true});
+        if (selected && form.isConnected) form.elements[name].value = selected;
+        return;
+      } catch (error) {
+        notice(error.message, true);
+      }
+    }
+    if (form.isConnected) await openFolder(path, name);
   },
   'folder-nav': (path) => openFolder(path),
   'folder-use': (path) => {
@@ -526,19 +546,44 @@ const actions = {
   upload: (id) => pick(false, id),
   region: () => {
     const row = state.letter;
-    const options = Object.entries(state.catalog.regions).map(([code, name]) => `<option value="${esc(code)}">${esc(name)}</option>`).join('');
-    formDialog('Регион и отчётный год', `<label class="field">Код региона<input name="region" list="regions" value="${esc(row.region)}" inputmode="numeric" pattern="[0-9]{2,3}" required></label><datalist id="regions">${options}</datalist>${yearField(row.period, state.catalog.default_period)}`,
+    const entries = Object.entries(state.catalog.regions).sort((a, b) => a[1].localeCompare(b[1], 'ru'));
+    if (row.region && !state.catalog.regions[row.region]) entries.push([row.region, row.region_name || row.region]);
+    const regionFilter = (query) => {
+      const terms = query.toLowerCase().replaceAll('ё', 'е').trim().split(/\s+/);
+      return entries.filter(([code, name]) => terms.every((term) => `${code} ${name}`.toLowerCase().replaceAll('ё', 'е').includes(term)));
+    };
+    const regionOptions = (items, value) => option('', 'Выберите регион', value) +
+      items.map(([code, name]) => option(code, `${code} — ${name}`, value)).join('');
+    const form = formDialog('Регион и отчётный год', `${field('Поиск по названию или коду', 'region_query', '', 'search')}<label class="field">Регион<select name="region" required>${regionOptions(entries, row.region)}</select></label>${yearField(row.period, state.catalog.default_period)}`,
       (data) => mutate('region', { ...data, previous: [row.region, row.period] }, 'Регион подтверждён'));
+    form.elements.region_query.addEventListener('input', (event) => {
+      const select = form.elements.region;
+      select.innerHTML = regionOptions(regionFilter(event.target.value), select.value);
+    });
   },
   link: (id) => mutate('link', { id: Number(id) }, 'Загрузка по ссылке подтверждена'),
+  'link-attach': (id) => {
+    const files = state.letter.files.filter((file) => file.source === 'manual' && file.state === 'stored' && file.link_id == null);
+    formDialog('Связать добавленный файл', `<label class="field">Файл<select name="file" required>${option('', 'Выберите файл', '')}${files.map((file) => option(file.id, file.name, '')).join('')}</select></label>`,
+      (data) => mutate('link', { ...data, id: Number(id), operation: 'attach' }, 'Файл связан со ссылкой'));
+  },
+  'link-unavailable': (id) => {
+    formDialog('Ссылка недоступна', '<label class="field">Причина<input name="reason" maxlength="500" required></label>',
+      (data) => mutate('link', { ...data, id: Number(id), operation: 'unavailable' }, 'Причина сохранена'));
+  },
   complete: () => mutate('complete', {}, 'Письмо обработано'),
   'file-edit': (id) => {
     const file = state.letter.files.find((row) => row.id === id);
+    const reportForms = state.catalog.report_forms || [];
+    const selectedKind = file.kind === 'Приложение' && reportForms.includes(file.qualifier)
+      ? `form:${file.qualifier}` : file.kind;
     formDialog('Классификация документа', `<p class="hint">${esc(file.name)}</p>
-      <label class="field">Тип документа<select name="kind" required>${option('', 'Выберите тип', file.kind)}${state.catalog.kinds.map((kind) => option(kind, kind, file.kind)).join('')}</select></label>
+      <label class="field">Тип документа<select name="kind" required>${option('', 'Выберите тип', selectedKind)}
+      <optgroup label="Материалы отчёта">${state.catalog.kinds.map((kind) => option(kind, kind, selectedKind)).join('')}</optgroup>
+      <optgroup label="Формы приложений">${reportForms.map((code) => option(`form:${code}`, code, selectedKind)).join('')}</optgroup></select></label>
       <label class="field">Направление<select name="direction">${['', 'молочный', 'мясной', 'прочее'].map((value) => option(value, value || 'Не указано', file.direction)).join('')}</select></label>
       ${file.review_problem ? `<p class="hint">${esc(file.review_problem)}</p>` : ''}`,
-      (data) => mutate('file', { ...data, id, operation: 'edit', previous: [file.kind, file.direction] }, 'Классификация сохранена'));
+      (data) => mutate('file', { ...data, id, operation: 'edit', previous: [file.kind, file.direction, file.qualifier] }, 'Классификация сохранена'));
   },
   'file-accept': (id) => mutate('file', { id, operation: 'accept' }, 'Документ принят'),
   'file-retry': (id) => mutate('file', { id, operation: 'retry' }),
