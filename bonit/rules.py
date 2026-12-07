@@ -1,6 +1,6 @@
 import re
 
-from .regions import named_regions, normalized
+from .regions import REGIONS, named_regions, normalized
 
 
 KINDS = (
@@ -16,23 +16,42 @@ REQUIRED = {
 }
 CODE = re.compile(r'(?:^|[/\\])\s*(\d{2,3})[ _.-]*(?=(?:мол|мяс)[ _.-]+скот|приложения|коневодство|свиноводство|овцеводство)', re.I)
 PERIOD = re.compile(r'(?i)\b(?:за|итогам)\s+(20\d\d)\b')
+REPLY_PREFIX = re.compile(r'^(?:(?:re|fw|fwd|ответ)(?:\[\d+\])?\s*:\s*)+', re.I)
+REGIONAL_THREAD = re.compile(r'^(\d{2,3})(?:\s+регион\b|\.\s+не хватает отчетов\b)')
+REGIONAL_AGENCIES = {
+    '02': r'\bбашкирск(?:ое|ого)\s+по\s+племенной\s+работе\b',
+    '04': r'\b(?:р\.\s*алтай\b|сиц\s+горно[- ]алтайск\w*)',
+    '13': r'\bмордовия[ _-]*госплем\b',
+    '18': r'\bминсельхоз\s+ур\b',
+}
+
+
+def agency_regions(value):
+    return {code for code, pattern in REGIONAL_AGENCIES.items() if re.search(pattern, value)}
 
 
 def suggested_region(value, filenames, sender='', body=''):
-    codes = named_regions(value)
+    subject = REPLY_PREFIX.sub('', normalized(value).strip())
+    codes = named_regions(subject) | agency_regions(subject)
+    codes.update(CODE.findall(subject))
+    if match := REGIONAL_THREAD.match(subject):
+        codes.add(match[1])
     for path in filenames:
         path = normalized(path)
         codes.update(CODE.findall(path))
+        codes.update(agency_regions(path.replace('_', ' ')))
         codes.update(re.findall(r'(?:^|[/\\])\s*(\d{2,3})[ _.-]+(?=региональный свод|свод бон|bonmilk|справка о|код[ы _]+район)', path))
         codes.update(re.findall(r'(?:^|[/\\])\s*крс[ _-]*[89][ _-]+(\d{2,3})(?=[ _.-])', path))
+    codes.intersection_update(REGIONS)
     if not codes:
         # Signatures often carry the only region while replies quote other senders.
         current = re.split(r'(?im)^\s*(?:>|-{2,}.*(?:исходное|original)|.*написал[аи]?:)\s*',
                            body[:5000], maxsplit=1)[0]
-        codes = named_regions(sender)
+        codes = named_regions(sender) | agency_regions(normalized(sender))
         for line in current.splitlines():
             if re.search(r'госплем|племенн\w*\s+служб|министерств|минсельхоз|отчет|направля', normalized(line)):
-                codes.update(named_regions(line))
+                codes.update(named_regions(line) | agency_regions(normalized(line)))
+    codes.intersection_update(REGIONS)
     return (next(iter(codes)) if len(codes) == 1 else '', ', '.join(sorted(codes)))
 
 
@@ -65,7 +84,7 @@ def classify(name, path):
         label = re.sub(r'\([^)]*\)', '', label)
         label = ' '.join(label.replace('_', ' ').split())
         farm = re.sub(r'\s+(?:ПР|ПЗ)$', '', label, flags=re.I).strip(' -')
-    elif re.search(r'bonmilk\d*\.mdb$', key):
+    elif re.search(r'bonmilk(?:\d*|[ _-]+изм(?:енения)?[ _-]+от[ _-]+\d{2}\.\d{2}\.\d{4})\.mdb$', key):
         kind, direction = 'База Бонмилк', 'молочный'
     elif 'коды районов и хозяйств' in key or 'код районов и хозяйств' in key:
         kind = 'Коды районов и хозяйств'
@@ -73,7 +92,8 @@ def classify(name, path):
         kind = 'Коды районов'
     elif re.search(r'код[ы _]+хозяйств', key):
         kind = 'Коды хозяйств'
-    elif 'bonmol_schet' in key or 'свод' in key and re.search(r'бон|мясплем|региональн', key):
+    elif ('bonmol_schet' in key or 'свод' in key and
+          re.search(r'бон|мясплем|региональн|\bсвод[ _-]+регион\b', key)):
         kind = 'Региональный свод'
     elif 'spravka' in key or re.search(r'справка.*(?:баз|бд)', key):
         kind = 'Справка о БД'

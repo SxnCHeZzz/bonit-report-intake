@@ -3,7 +3,7 @@
 import hashlib
 import imaplib
 import re
-from contextlib import closing
+from contextlib import ExitStack, closing
 from datetime import date, datetime, timedelta, timezone
 
 from . import imap
@@ -11,6 +11,12 @@ from .model import MAX_EMAIL, Register
 
 WEB_DEFAULTS = {'folder': '', 'minutes': 10, 'descendants': False}
 IMAP_MONTHS = 'Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec'.split()
+
+
+class FolderInterrupted(imaplib.IMAP4.abort):
+    def __init__(self, imported):
+        super().__init__('Соединение прервано. Оставшиеся письма сохранены в очереди.')
+        self.imported = imported
 
 
 def profile_settings(register):
@@ -37,7 +43,8 @@ def imap_date(value):
 
 
 def list_folders(profile, secret):
-    with imap.connection(profile, secret) as client:
+    with ExitStack() as session:
+        client = session.enter_context(imap.connection(profile, secret))
         response = client.list_mailboxes()
     return [{'key': raw.hex(), 'parts': parts, 'selectable': selectable}
             for raw, parts, selectable in imap.folder_entries(response)]
@@ -55,12 +62,17 @@ def synchronize(profile, secret, data, storage, lock, stop, *, history=None, **r
             if stop.is_set():
                 break
             try:
+                if client is None:
+                    client = session.enter_context(imap.connection(profile, secret))
                 imported += sync_folder(client, folder, key, profile, data, storage, lock, stop, issues,
                                         history=history, **registry)
             except (OSError, ValueError, RuntimeError, imaplib.IMAP4.error) as error:
                 issues.append(f'{label} — {error}')
                 if isinstance(error, imaplib.IMAP4.abort):
-                    break
+                    if isinstance(error, FolderInterrupted):
+                        imported += error.imported
+                    session.close()
+                    client = None
     return imported, issues
 
 
@@ -98,7 +110,8 @@ def sync_folder(client, folder, key, profile, data, storage, lock, stop, issues,
         if history is None and discovered:
             db.execute('UPDATE web_mail_cursor SET last_uid=? WHERE folder=?', (max(discovered), prefix))
         db.execute("""DELETE FROM web_mail_queue WHERE folder=? AND epoch=? AND EXISTS (
-            SELECT 1 FROM emails WHERE origin=? || web_mail_queue.uid AND parsed=1)""", (prefix, epoch, origin_prefix))
+            SELECT 1 FROM email_sources s JOIN emails e ON e.id=s.email_id
+            WHERE s.origin=? || web_mail_queue.uid AND e.parsed=1)""", (prefix, epoch, origin_prefix))
         pending = [row['uid'] for row in db.execute(
             'SELECT uid FROM web_mail_queue WHERE folder=? AND epoch=? ORDER BY uid', (prefix, epoch))
             if history is None or row['uid'] in discovered]
@@ -107,7 +120,10 @@ def sync_folder(client, folder, key, profile, data, storage, lock, stop, issues,
         if stop.is_set():
             break
         uid = str(number)
-        status, meta = client.uid('FETCH', uid, '(UID RFC822.SIZE INTERNALDATE)')
+        try:
+            status, meta = client.uid('FETCH', uid, '(UID RFC822.SIZE INTERNALDATE)')
+        except (OSError, imaplib.IMAP4.abort) as error:
+            raise FolderInterrupted(imported) from error
         header = next((piece for piece in meta or () if isinstance(piece, bytes)
                        and imap.matches_uid(piece, uid) and b'RFC822.SIZE' in piece), b'')
         size = re.search(rb'RFC822.SIZE (\d+)', header)
@@ -115,7 +131,10 @@ def sync_folder(client, folder, key, profile, data, storage, lock, stop, issues,
         if status != 'OK' or size is None or int(size[1]) > MAX_EMAIL:
             issues.append(f'Письмо {uid} недоступно или превышает лимит. Оставлено на повторную проверку.')
             continue
-        raw = imap.read_message(client, uid, int(size[1]), stop)
+        try:
+            raw = imap.read_message(client, uid, int(size[1]), stop)
+        except (OSError, imaplib.IMAP4.abort) as error:
+            raise FolderInterrupted(imported) from error
         if stop.is_set():
             break
         with lock, closing(Register(data, storage, **registry)) as register:

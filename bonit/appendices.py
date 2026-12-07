@@ -10,11 +10,13 @@ from xml.etree import ElementTree as ET
 from zipfile import BadZipFile, ZipFile
 
 from .regions import normalized
+from .rules import classify
 
 EXTENSIONS = frozenset({'.xlsx', '.xlsm', '.csv', '.pdf'})
 CAP = 24 * 1024**2
 SCAN_BYTES = 96 * 1024**2
 MARKER = re.compile(r'(?<![а-яa-z0-9])(крс|лаб)[\s.№_—–-]*(\d{1,2})(?:[.,](\d))?(?!\d)', re.I)
+RANGE_END = re.compile(r'\s*[-–—]\s*\d{1,2}(?:[.,]\d)?(?!\d)')
 INTERNAL_NUMBER = re.compile(r'^приложение\s*№?\s*(\d{1,2}(?:[.,]\d)?)(?![\d.])(?:\s*\(|\s*$)')
 SHEET_NS = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'
 LINK_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
@@ -25,14 +27,23 @@ def clean(value):
 
 
 def tokens(value):
-    return {f'{"КРС" if group.lower() == "крс" else "Лаб"}-{number}{"." + sub if sub else ""}'
-            for group, number, sub in MARKER.findall(value)}
+    codes = set()
+    for marker in MARKER.finditer(value):
+        if RANGE_END.match(value, marker.end()):
+            continue
+        group, number, sub = marker.groups()
+        codes.add(f'{"КРС" if group.lower() == "крс" else "Лаб"}-{number}{"." + sub if sub else ""}')
+    return codes
 
 
 SIGNATURES = {
     f'КРС-{number}.{index}': (title, direction, header)
     for number, (title, header) in {
+        1: ('технологический уровень менеджмента крупного рогатого скота',
+            'во всех категориях сельскохозяйственных организаций'),
+        2: ('о поголовье крупного рогатого скота', 'направления продуктивности'),
         3: ('отчет о постановке быков-производителей', 'дата завоза семени'),
+        4: ('отчет по воспроизводству стада', 'направления продуктивности'),
         5: ('отчет о наличии племенных быков-производителей', 'наличие быков на'),
         6: ('отчет о наличии и движении спермопродукции', 'наличие спермопродукции на отчетную дату'),
     }.items()
@@ -53,6 +64,27 @@ SIGNATURES.update({
     'Лаб-6': ('отчет о проведении генотипирования', 'наименование молекулярно-генетической лаборатории',
               'в отношении которого проведены исследования'),
 })
+
+SUMMARY_TITLES = (
+    'породный и классный состав', 'характеристика молочности полновозрастных коров',
+    'производственное использование коров', 'характеристика быков и коров по живой массе',
+    'характеристика молодняка по живой массе', 'классность и живая масса реализован',
+)
+
+
+def document_header(rows):
+    head = ' | '.join(value for row in rows[:8] for value in row)
+    if 'список кодов районов и организаций' in head and 'код региона' in head:
+        return 'Коды районов и хозяйств'
+    if 'список кодификаторов районов' in head and 'код региона' in head:
+        return 'Коды районов'
+    if 'список кодификаторов организаций' in head and 'наименование района' in head:
+        return 'Коды хозяйств'
+    if any(title in head for title in SUMMARY_TITLES) and all(
+        word in head for word in ('племзаводы', 'племрепродукторы')
+    ):
+        return 'Региональный свод'
+    return ''
 
 
 @dataclass(frozen=True)
@@ -148,9 +180,17 @@ def type_signatures(text):
 
 
 def sheet_type(rows):
-    matching = type_signatures(' | '.join(value for row in rows for value in row))
+    text = ' | '.join(value for row in rows for value in row)
+    matching = type_signatures(text)
     if matching:
         return matching
+    header_numbers = {match[1].replace(',', '.') for row in rows[:4] for value in row
+                      if (match := INTERNAL_NUMBER.match(value))}
+    if len(header_numbers) == 1 and (number := next(iter(header_numbers))) in {'1.1', '1.2'}:
+        opposite = 'мясного направления' if number.endswith('.1') else 'молочного направления'
+        if opposite not in text and all(phrase in text for phrase in (SIGNATURES[f'КРС-{number}'][0],
+                                                                     SIGNATURES[f'КРС-{number}'][2])):
+            return {f'КРС-{number}'}
     for row in rows[:8]:
         fields = ' | '.join(row)
         if not all(token in fields for token in ('порода', 'хозяйство', 'область', 'номер')):
@@ -161,12 +201,14 @@ def sheet_type(rows):
     return set()
 
 
-def workbook_types(path):
+def workbook_types(path, documents=None):
     confirmed, disputed = set(), False
     for title, grid in Spreadsheet(path).sheets():
         rows = [[clean(value) for value in row.values()] for row in grid[:24]]
         found = sheet_type(rows)
         if not found:
+            if documents is not None and (kind := document_header(rows)):
+                documents.add(kind)
             continue
         identifiers = tokens(title)
         if len(found) == 1:
@@ -225,23 +267,26 @@ def pdf_types(path):
 def classify_content(path, name, relative_name, extension):
     if extension not in EXTENSIONS:
         return None
+    if extension == '.pdf' and classify(name, relative_name)[0] in {'Сопроводительное письмо', 'Пояснение'}:
+        return None
     path = Path(path)
     named = tokens(name)
     hints = named.intersection(SIGNATURES)
     package_hint = 'приложени' in clean(name)
     disputed = False
+    documents = set()
     try:
         if extension in {'.xlsx', '.xlsm'}:
-            codes, disputed = workbook_types(path)
+            codes, disputed = workbook_types(path, documents)
         elif extension == '.csv':
             codes = csv_types(path)
-        elif named or re.search(r'(?:^|[/\\])\s*\d{2,3}[ _.-]+приложения(?=$|[\W_])', clean(relative_name)):
-            codes = pdf_types(path)
         else:
-            return None
+            codes = pdf_types(path)
     except (OSError, ValueError, KeyError, IndexError, ET.ParseError, BadZipFile, RuntimeError):
         return FileType(evidence='Не удалось завершить анализ содержимого файла') if hints or package_hint else None
     if not codes:
+        if len(documents) == 1 and not hints and not package_hint:
+            return FileType(next(iter(documents)), evidence='Заголовок и колонки подтверждают тип документа')
         return None
     if disputed or named - codes:
         labels = ', '.join(sorted(codes))
@@ -252,4 +297,5 @@ def classify_content(path, name, relative_name, extension):
     direction = {'КРС-8': 'молочный', 'КРС-9': 'мясной'}.get(code, '')
     if direction:
         return FileType(code, direction=direction, evidence=f'Заголовки и колонки соответствуют типу {code}')
-    return FileType('Приложение', code, evidence=f'Заголовки и колонки соответствуют типу {code}')
+    direction = {'1': 'молочный', '2': 'мясной'}.get(code[-1], '') if code.startswith('КРС-') and '.' in code else ''
+    return FileType('Приложение', code, direction, f'Заголовки и колонки соответствуют типу {code}')

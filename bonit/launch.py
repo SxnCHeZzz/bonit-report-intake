@@ -10,8 +10,8 @@ from urllib.request import HTTPSHandler, build_opener
 
 from .imap import diagnostics, tls_context
 from .settings import default_data, process_lock
-from .web import Workspace, workspace_options
-from .web_registry import RegistryUnavailable
+from .web import SCHEMA, Workspace, workspace_options
+from .web_registry import RegistryUnavailable, migrate_registry
 
 
 def alert(message, *, retry=False):
@@ -63,6 +63,17 @@ def launch(data):
 
 def main():
     data = default_data().with_name('Bonit Workspace')
+    if len(sys.argv) > 1:
+        if len(sys.argv) != 3 or sys.argv[1] != '--migrate-registry':
+            alert('Для переноса укажите --migrate-registry и путь к новой локальной базе.')
+            return
+        try:
+            target = migrate_registry(data, Path(sys.argv[2]), SCHEMA)
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
+            alert(str(error))
+        else:
+            alert(f'Локальная копия подготовлена. Запустите приложение с ярлыка.\n\n{target}')
+        return
     while True:
         try:
             launch(data)

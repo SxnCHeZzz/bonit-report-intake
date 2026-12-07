@@ -1,9 +1,9 @@
 import ctypes as C
 import ctypes.util
 import os
-import re
 import stat
 import time
+import unicodedata
 import zipfile
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
@@ -47,7 +47,8 @@ class Budget:
 def checked_path(value):
     name = value.replace('\\', '/')
     parts = PurePosixPath(name).parts
-    if not parts or name.startswith('/') or ':' in name or '..' in parts or re.search(r'[\x00-\x1f]', name):
+    if (not parts or name.startswith('/') or ':' in name or '..' in parts
+            or any(unicodedata.category(char) in {'Cc', 'Cf'} for char in name)):
         raise ArchiveError('Недопустимый путь внутри архива')
     return '/'.join(parts)
 
@@ -163,8 +164,9 @@ def native_entries(path, report):
 
 
 @contextmanager
-def archive_entries(path, report):
-    iterator = (zip_entries if path.suffix.casefold() == '.zip' else native_entries)(path, report)
+def archive_entries(path, report, *, file_format=None):
+    extension = file_format or path.suffix.casefold()
+    iterator = (zip_entries if extension == '.zip' else native_entries)(path, report)
     try:
         yield iterator
     finally:

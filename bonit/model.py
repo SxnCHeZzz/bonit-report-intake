@@ -6,6 +6,7 @@ import re
 import shutil
 import sqlite3
 import tempfile
+import unicodedata
 import uuid
 import zipfile
 from contextlib import closing, suppress
@@ -15,8 +16,10 @@ from pathlib import Path
 from .appendices import EXTENSIONS as CONTENT_EXTENSIONS, classify_content
 from .archives import ARCHIVES, CHUNK, MAX_DEPTH, MAX_FILE, ArchiveError, Budget, archive_entries, checked_path
 from .filenames import display_name
+from .layout import LayoutConflict, direction_folder, path_key, regional_candidates, year_folder
 from .message import parse_email
 from .publication import publish_exclusive
+from .register_upgrade import VERSION, form_code, upgrade
 from .regions import region_label
 from .rules import KINDS, REQUIRED, classify, normalized, reporting_period, suggested_region
 
@@ -41,14 +44,19 @@ def digest(path):
 
 
 def safe_name(name):
-    leaf = re.split(r'[/\\]', name)[-1]
+    leaf = re.split(r'[/\\]', visible_name(name))[-1].rstrip(' .')
     stem, suffix = os.path.splitext(leaf)
     stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', stem).strip(' .')[:65] or 'файл'
     suffix = suffix if re.fullmatch(r'\.[A-Za-z0-9]{1,9}', suffix) else ''
     return f'{stem}{suffix.lower()}'
 
 
+def visible_name(name):
+    return ''.join(char for char in name if unicodedata.category(char) not in {'Cc', 'Cf'})
+
+
 def attachment_label(name):
+    name = visible_name(name)
     match = re.fullmatch(r'cloud attachment(\.[A-Za-z0-9]+)?', name, re.I)
     return 'Облачное вложение' + (match[1] or '') if match else name
 
@@ -66,7 +74,8 @@ def available_name(name, taken):
 
 
 def effective_format(name, signature):
-    ext = Path(name).suffix.casefold()
+    leaf = re.split(r'[/\\]', visible_name(name))[-1].rstrip(' .')
+    ext = Path(leaf).suffix.casefold()
     known = next((candidate for magic, candidate in (
         (b'PK\x03\x04', '.zip'), (b'PK\x05\x06', '.zip'),
         (b'Rar!\x1a\x07', '.rar'), (b"7z\xbc\xaf\x27\x1c", '.7z'),
@@ -86,13 +95,14 @@ def effective_format(name, signature):
 class Register:
     regional_reports = False
 
-    def __init__(self, data, storage, *, database=None, expected_identity=None, regional_storage=False):
+    def __init__(self, data, storage, *, database=None, expected_identity=None, regional_storage=False, local_database=False, storage_guard=None):
         self.data = Path(data).resolve()
         self.data.mkdir(parents=True, mode=0o700, exist_ok=True)
         self.stage = self.data / 'ожидающие-и-резервные-копии'
         self.stage.mkdir(mode=0o700, exist_ok=True)
         self.storage = Path(storage).absolute()
         self.regional_storage = regional_storage
+        self.storage_guard = storage_guard
         if database is None:
             self.db = sqlite3.connect(self.data / 'register.sqlite3', timeout=10)
             self.db.execute('PRAGMA journal_mode=WAL')
@@ -103,7 +113,9 @@ class Register:
                     identity = self.db.execute("SELECT value FROM metadata WHERE key='uuid'").fetchone()
                     if identity is None or identity[0] != expected_identity:
                         raise OSError('По сохранённому пути находится другая база реестра')
-                if self.db.execute('PRAGMA journal_mode=DELETE').fetchone()[0] != 'delete':
+                mode = 'wal' if local_database else 'delete'
+                current = self.db.execute('PRAGMA journal_mode').fetchone()[0]
+                if current != mode and self.db.execute(f'PRAGMA journal_mode={mode}').fetchone()[0] != mode:
                     raise OSError('Диск не поддерживает нужный режим записи реестра')
             except (OSError, sqlite3.Error):
                 self.db.close()
@@ -111,7 +123,7 @@ class Register:
         self.db.row_factory = sqlite3.Row
         self.db.execute('PRAGMA synchronous=FULL')
         version = self.db.execute('PRAGMA user_version').fetchone()[0]
-        if version > 3:
+        if version > VERSION:
             self.db.close()
             raise ValueError('База создана более новой версией приложения')
         self.db.executescript(Path(__file__).with_name('schema.sql').read_text(encoding='utf-8'))
@@ -131,6 +143,7 @@ class Register:
             with self.db:
                 self.db.execute('ALTER TABLE files ADD COLUMN content_checked INTEGER NOT NULL DEFAULT 0')
                 self.db.execute('PRAGMA user_version=3')
+        upgrade(self.db, version)
         with self.db:
             self.db.execute("INSERT OR IGNORE INTO metadata VALUES ('uuid', ?)", (uuid.uuid4().hex,))
         self.identity = self.db.execute("SELECT value FROM metadata WHERE key='uuid'").fetchone()[0]
@@ -160,6 +173,8 @@ class Register:
                 self.db.execute("INSERT OR REPLACE INTO metadata VALUES ('storage', ?)", (str(self.storage),))
 
     def verify_storage(self):
+        if self.storage_guard is not None:
+            self.storage_guard(self.storage)
         marker = self.storage / MARKER
         try:
             if marker.is_symlink() or marker.read_text(encoding='ascii') != self.identity:
@@ -186,8 +201,7 @@ class Register:
                 raise ValueError('Путь хранения содержит ссылку или перенаправление')
         return dest
 
-    def letter_directory(self, letter, region):
-        folder = safe_name(region_label(region)) if region else 'Без региона'
+    def letter_name(self, letter):
         date = letter['registered'][:10]
         with self.db:
             found = self.db.execute('SELECT name FROM letter_folders WHERE email_id=?', (letter['id'],)).fetchone()
@@ -200,13 +214,58 @@ class Register:
                     'SELECT 1 FROM letter_folders WHERE name_key=?', (value.casefold(),)).fetchone())
                 self.db.execute('INSERT INTO letter_folders VALUES (?,?,?)',
                                 (letter['id'], name, name.casefold()))
-        return f'{folder}/{name}'
+        return name
+
+    def region_folder(self, region):
+        self.verify_storage()
+        if not region:
+            return 'Без региона'
+        pin = self.db.execute('SELECT path FROM region_folders WHERE region=?', (region,)).fetchone()
+        candidates = regional_candidates(self.storage, region)
+        if pin and pin['path'] in candidates:
+            return pin['path']
+        if len(candidates) > 1 or pin and candidates:
+            raise LayoutConflict(f'Выберите папку региона {region}: {", ".join(candidates)}')
+        folder = pin['path'] if pin else candidates[0] if candidates else safe_name(region_label(region))
+        self.checked_storage_path(folder).mkdir(exist_ok=True)
+        with self.db:
+            self.db.execute('INSERT OR IGNORE INTO region_folders VALUES (?,?,?)',
+                            (region, folder, path_key(folder)))
+        return folder
+
+    def choose_region_folder(self, region, folder):
+        self.verify_storage()
+        if not re.fullmatch(r'[0-9]{2,3}', region) or folder not in regional_candidates(self.storage, region):
+            raise ValueError('Выберите существующую папку с этим кодом региона')
+        with self.db:
+            self.db.execute('''INSERT INTO region_folders VALUES (?,?,?) ON CONFLICT(region)
+                               DO UPDATE SET path=excluded.path,path_key=excluded.path_key''',
+                            (region, folder, path_key(folder)))
+            self.db.execute('INSERT OR IGNORE INTO layout_queue(email_id) SELECT id FROM emails WHERE region=?',
+                            (region,))
+            self.audit('Выбрана папка региона', region, {'папка': folder})
+
+    def letter_directory(self, letter, folder, direction):
+        base = self.checked_storage_path(folder)
+        period = letter['period']
+        year = year_folder(base, period) if period else 'Без отчётного года'
+        group = direction_folder(base / year, direction)
+        return f'{folder}/{year}/{group}/{self.letter_name(letter)}'
+
+    def occupied_paths(self, directory, source):
+        prefix = f'{directory}/{SOURCE_FOLDERS[source]}'
+        occupied = {path_key(row['storage_path']) for row in self.db.execute(
+            'SELECT storage_path FROM files WHERE substr(storage_path,1,?)=?', (len(prefix)+1, prefix+'/'))}
+        with suppress(OSError, ValueError):
+            folder = self.checked_storage_path(prefix)
+            occupied.update(path_key(f'{prefix}/{item.name}') for item in folder.iterdir())
+        return occupied
 
     @staticmethod
     def regional_file_path(directory, source, name, occupied):
         folder = f'{directory}/{SOURCE_FOLDERS[source]}'
         filename = 'Исходное письмо.eml' if source == 'original' else safe_name(attachment_label(name))
-        leaf = available_name(filename, lambda value: f'{folder}/{value}'.casefold() in occupied)
+        leaf = available_name(filename, lambda value: path_key(f'{folder}/{value}') in occupied)
         return f'{folder}/{leaf}'
 
     def file(self, ident):
@@ -219,29 +278,36 @@ class Register:
         stage_id = uuid.uuid4().hex
         current = self.stage / f'{stage_id}-{safe_name(name)}'
         total, hasher, signature = 0, hashlib.sha256(), b''
-        with current.open('xb') as handle:
-            while True:
-                block = stream.read(CHUNK)
-                if not block:
-                    break
-                total += len(block)
-                if total > MAX_FILE or self.stage_size + len(block) > STAGE_LIMIT:
-                    raise ArchiveError('Достигнут лимит файла или локального резерва')
-                if budget:
-                    budget.consume(len(block))
-                if not signature:
-                    signature = block[:16]
-                handle.write(block)
-                self.stage_size += len(block)
-                hasher.update(block)
-            handle.flush()
-            os.fsync(handle.fileno())
+        total_written = 0
+        try:
+            with current.open('xb') as handle:
+                while True:
+                    block = stream.read(CHUNK)
+                    if not block:
+                        break
+                    total += len(block)
+                    if total > MAX_FILE or self.stage_size + len(block) > STAGE_LIMIT:
+                        raise ArchiveError('Достигнут лимит файла или локального резерва')
+                    if budget:
+                        budget.consume(len(block))
+                    if not signature:
+                        signature = block[:16]
+                    handle.write(block)
+                    self.stage_size += len(block)
+                    total_written += len(block)
+                    hasher.update(block)
+                handle.flush()
+                os.fsync(handle.fileno())
+        except BaseException:
+            with suppress(OSError):
+                current.unlink(missing_ok=True)
+            self.stage_size -= total_written
+            raise
         extension, issue = effective_format(name, signature)
         if extension in ARCHIVES and current.suffix != extension:
             alias = current.with_name(current.name + extension)
-            os.link(current, alias)
+            current.rename(alias)
             current = alias
-            self.stage_size += total
         return stage_id, current.name, hasher.hexdigest(), total, extension, issue
 
     def upsert_file(self, email_id, origin, source, name, relative_name, stream,
@@ -266,12 +332,16 @@ class Register:
             farm_status = status[1].upper() if status else ''
         if source == 'original':
             kind, direction, farm, qualifier, evidence = '', '', '', '', 'Оригинал письма'
-        letter = self.db.execute('SELECT id, registered, region, subject FROM emails WHERE id=?',
+        letter = self.db.execute('SELECT id, registered, region, period, subject FROM emails WHERE id=?',
                                  (email_id,)).fetchone()
         if self.regional_storage:
-            directory = self.letter_directory(letter, letter['region'])
-            occupied = {row['storage_path'].casefold() for row in self.db.execute(
-                'SELECT storage_path FROM files WHERE email_id=?', (email_id,))}
+            try:
+                directory = self.letter_directory(letter, self.region_folder(letter['region']), direction)
+            except (OSError, ValueError) as error:
+                directory = f"Без региона/{self.letter_name(letter)}"
+                with self.db:
+                    self.queue_layout(email_id, str(error))
+            occupied = self.occupied_paths(directory, source)
             path = self.regional_file_path(directory, source, name, occupied)
         else:
             date = letter['registered'][:7].replace('-', '/')
@@ -280,11 +350,11 @@ class Register:
             self.db.execute(
                 """INSERT INTO files(id,email_id,parent_id,link_id,origin,source,name,relative_name,
                 stage_path,storage_path,file_format,sha256,size,kind,direction,farm,qualifier,evidence,
-                state,issue,archive_state,breed,farm_status) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                state,issue,archive_state,breed,farm_status,form_code) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (ident, email_id, parent, link, origin, source, name, relative_name, staged, path,
                  extension, sha, size, kind, direction, farm, qualifier, evidence,
                  'hold' if issue else 'pending', issue,
-                 'pending' if (extension in ARCHIVES or VOLUMES.search(name)) and not issue else '', breed, farm_status),
+                 'pending' if (extension in ARCHIVES or VOLUMES.search(name)) and not issue else '', breed, farm_status, form_code(kind, qualifier)),
             )
         self.publish(ident)
         self.classify_file_contents(self.file(ident))
@@ -307,12 +377,14 @@ class Register:
         result = classify_content(path, row['name'], row['relative_name'], row['file_format'])
         with self.db:
             if result:
+                if self.regional_storage and result.direction and result.direction != row['direction']:
+                    self.queue_layout(row['email_id'])
                 keep_farm = result.kind in {'КРС-8', 'КРС-9'} and row['kind'] == result.kind
                 self.db.execute('''UPDATE files SET kind=?,qualifier=?,direction=?,evidence=?,farm=?,breed=?,
-                    farm_status=?,content_checked=1 WHERE id=?''', (result.kind,
+                    farm_status=?,form_code=?,content_checked=1 WHERE id=?''', (result.kind,
                     row['qualifier'] if keep_farm else result.qualifier, result.direction or row['direction'],
                     result.evidence, row['farm'] if keep_farm else '', row['breed'] if keep_farm else '',
-                    row['farm_status'] if keep_farm else '', row['id']))
+                    row['farm_status'] if keep_farm else '', form_code(result.kind, result.qualifier), row['id']))
             else:
                 self.db.execute('UPDATE files SET content_checked=1 WHERE id=?', (row['id'],))
         return bool(result)
@@ -368,29 +440,31 @@ class Register:
                     if not current.is_file() or digest(current) != row['sha256']:
                         continue
                     old.unlink()
-                    for directory in old.parents:
-                        if directory == self.storage:
-                            break
-                        try:
-                            directory.rmdir()
-                        except OSError:
-                            break
                 with self.db:
                     self.db.execute('DELETE FROM retired_storage_paths WHERE path=?', (row['path'],))
             except (OSError, ValueError):
                 continue
 
     def prepare_regional_move(self, letter, files, region):
-        directory = self.letter_directory(letter, region)
-        # Preserve paths already in the current layout when older files share a name.
-        occupied = {row['storage_path'].casefold() for row in files
-                    if row['storage_path'].startswith(f'{directory}/')}
+        folder = self.region_folder(region)
+        occupied = {}
         changes = []
         for row in files:
-            if not row['storage_path'].startswith(f'{directory}/'):
-                path = self.regional_file_path(directory, row['source'], row['name'], occupied)
-                occupied.add(path.casefold())
-                changes.append((row, path))
+            directory = self.letter_directory(letter, folder, row['direction'])
+            prefix = f"{directory}/{SOURCE_FOLDERS[row['source']]}/"
+            if row['storage_path'].startswith(prefix):
+                continue
+            if prefix not in occupied:
+                occupied[prefix] = self.occupied_paths(directory, row['source'])
+            reserved = occupied[prefix]
+            for old in self.db.execute('SELECT path FROM retired_storage_paths WHERE file_id=?', (row['id'],)):
+                if old['path'].startswith(prefix):
+                    path = self.checked_storage_path(old['path'])
+                    if path.is_file() and digest(path) == row['sha256']:
+                        reserved.discard(path_key(old['path']))
+            path = self.regional_file_path(directory, row['source'], row['name'], reserved)
+            reserved.add(path_key(path))
+            changes.append((row, path))
         if not changes:
             return changes
         self.verify_storage()
@@ -416,7 +490,8 @@ class Register:
 
     def set_state(self, ident, state, issue):
         with self.db:
-            self.db.execute('UPDATE files SET state=?, issue=? WHERE id=?', (state, issue, ident))
+            self.db.execute("""UPDATE files SET state=?, issue=?, publish_attempt=strftime('%Y-%m-%dT%H:%M:%f','now')
+                               WHERE id=?""", (state, issue, ident))
             if state == 'stored':
                 self.db.execute("""UPDATE links SET status='added' WHERE status='pending' AND id=
                     (SELECT link_id FROM files WHERE id=?)""", (ident,))
@@ -428,27 +503,68 @@ class Register:
             self.db.execute('INSERT OR IGNORE INTO retired_storage_paths VALUES (?,?)',
                             (file['storage_path'], file['id']))
 
+    def queue_layout(self, ident, issue=''):
+        self.db.execute('''INSERT INTO layout_queue(email_id,issue) VALUES (?,?) ON CONFLICT(email_id)
+                           DO UPDATE SET issue=excluded.issue''', (ident, issue))
+
+    def apply_queued_layout(self, ident):
+        if not self.db.execute('SELECT 1 FROM layout_queue WHERE email_id=?', (ident,)).fetchone():
+            return
+        mail, files, _ = self.detail(ident, classify=False)
+        try:
+            moves = self.prepare_regional_move(mail, files, mail['region'])
+        except (OSError, ValueError) as error:
+            with self.db:
+                self.queue_layout(ident, str(error))
+                self.db.execute("""UPDATE layout_queue SET attempted=strftime('%Y-%m-%dT%H:%M:%f','now')
+                                   WHERE email_id=?""", (ident,))
+            return
+        with self.db:
+            self.store_regional_paths(moves)
+            self.db.execute('DELETE FROM layout_queue WHERE email_id=?', (ident,))
+        with suppress(OSError, ValueError):
+            self.cleanup_retired_storage()
+
     def ingest(self, raw, origin, region='', received='', period=''):
         if len(raw) > MAX_EMAIL:
             raise ValueError('Письмо превышает установленный лимит')
-        parsed = parse_email(raw)
         raw_hash = hashlib.sha256(raw).hexdigest()
-        existing = self.db.execute('SELECT * FROM emails WHERE origin=?', (origin,)).fetchone()
+        existing = self.db.execute('''SELECT e.* FROM email_sources s JOIN emails e ON e.id=s.email_id
+                                     WHERE s.origin=?''', (origin,)).fetchone()
+        if existing is None:
+            existing = self.db.execute('SELECT * FROM emails WHERE origin=?', (origin,)).fetchone()
+        channel = origin.partition(':')[0]
+        if existing is None and channel in {'imap', 'eml'}:
+            other = 'eml:%' if channel == 'imap' else 'imap:%'
+            matches = self.db.execute('SELECT * FROM emails WHERE raw_hash=? LIMIT 2', (raw_hash,)).fetchall()
+            if len(matches) == 1 and self.db.execute(
+                'SELECT 1 FROM email_sources WHERE email_id=? AND origin LIKE ?', (matches[0]['id'], other)
+            ).fetchone():
+                existing = matches[0]
         if existing and existing['raw_hash'] != raw_hash:
             raise ValueError('Источник уже зарегистрирован с другим содержимым')
         ident = existing['id'] if existing else uuid.uuid4().hex
-        found, evidence = suggested_region(parsed['subject'], [f[1] for f in parsed['files']] +
-                                          [item['name'] for item in parsed['links']], parsed['sender'], parsed['body'])
-        if not existing:
-            with self.db:
+        parsed = None
+        with self.db:
+            if not existing:
+                parsed = parse_email(raw)
+                found, evidence = suggested_region(parsed['subject'], [f[1] for f in parsed['files']] +
+                    [item['name'] for item in parsed['links']], parsed['sender'], parsed['body'])
                 self.db.execute("""INSERT INTO emails(id,origin,raw_hash,subject,sender,sent,
                     received,message_id,body,region,period,region_evidence) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (ident, origin, raw_hash, parsed['subject'], parsed['sender'], parsed['sent'], received,
                      parsed['message_id'], parsed['body'], region or found,
                      reporting_period(parsed['subject'], parsed['body']) or period, evidence))
                 self.audit('Письмо зарегистрировано', ident, {'источник': origin.split(':')[0]})
+            self.db.execute('''INSERT INTO email_sources(origin,email_id,received) VALUES(?,?,?)
+                ON CONFLICT(origin) DO UPDATE SET received=excluded.received WHERE email_sources.received='' ''',
+                            (origin, ident, received))
+            if received and existing and not existing['received']:
+                self.db.execute('UPDATE emails SET received=? WHERE id=?', (received, ident))
         if existing and existing['parsed']:
             return ident
+        if parsed is None:
+            parsed = parse_email(raw)
         with self.db:
             self.db.executemany('INSERT OR IGNORE INTO links(email_id,url,domain,name,size) VALUES(?,?,?,?,?)',
                 [(ident, l['url'], l['domain'], l['name'], l['size']) for l in parsed['links']])
@@ -458,6 +574,8 @@ class Register:
             item = self.upsert_file(ident, f'mime:{section}', 'attachments', name, name, io.BytesIO(content))
             self.expand(item, budget)
         self.update_region_evidence(ident)
+        if self.regional_storage:
+            self.apply_queued_layout(ident)
         with self.db:
             self.db.execute('UPDATE emails SET parsed=1 WHERE id=?', (ident,))
         return ident
@@ -486,6 +604,8 @@ class Register:
                                      link=link, expected_hash=hasher)
         self.expand(ident, Budget())
         self.update_region_evidence(email_id)
+        if self.regional_storage:
+            self.apply_queued_layout(email_id)
         return ident
 
     def update_region_evidence(self, ident):
@@ -499,11 +619,9 @@ class Register:
                 AND (region_evidence<>? OR (region='' AND region_confirmed=0 AND ?<>''))""",
                 (evidence, region, ident, evidence, region))
         if self.regional_storage and region and not mail['region'] and not mail['region_confirmed']:
-            with suppress(OSError, ValueError):
-                moves = self.prepare_regional_move(mail, files, region)
-                with self.db:
-                    self.store_regional_paths(moves)
-                self.cleanup_retired_storage()
+            with self.db:
+                self.queue_layout(ident)
+            self.apply_queued_layout(ident)
 
     def refresh_regions(self):
         if self.db.execute("SELECT 1 FROM metadata WHERE key='region_rules_v2'").fetchone():
@@ -538,11 +656,19 @@ class Register:
         elif depth > MAX_DEPTH:
             issues.append('Превышена глубина вложенных архивов')
         else:
+            stage = self.stage / parent['stage_path']
+            using_archive_copy = not stage.is_file()
+            if using_archive_copy:
+                try:
+                    self.verify_storage()
+                except (OSError, ValueError):
+                    return
             try:
-                stage = self.stage / parent['stage_path']
+                if using_archive_copy:
+                    stage = self.file_path(parent)
                 if not stage.is_file() or stage.is_symlink() or digest(stage) != parent['sha256']:
-                    raise ArchiveError('Локальная копия архива недоступна или изменена')
-                with archive_entries(stage, lambda msg: issues.append(msg)) as entries:
+                    raise ArchiveError('Проверенная копия архива недоступна или изменена')
+                with archive_entries(stage, issues.append, file_format=parent['file_format']) as entries:
                     for index, name, stream, size in entries:
                         budget.entry()
                         try:
@@ -578,6 +704,54 @@ class Register:
         for row in self.db.execute("SELECT id FROM files WHERE archive_state='pending' AND parent_id IS NULL").fetchall():
             self.expand(row['id'], Budget())
 
+    def recover_web(self):
+        # Archive parsing can continue from local stage while publication is suspended.
+        for row in self.db.execute("""SELECT f.*, e.origin AS email_origin, e.received, e.period
+              FROM files f JOIN emails e ON e.id=f.email_id
+              WHERE e.parsed=0 AND f.source='original' LIMIT 20""").fetchall():
+            with suppress(OSError, ValueError):
+                path = self.stage / row['stage_path']
+                if not path.is_file():
+                    self.verify_storage()
+                    path = self.file_path(row)
+                self.ingest(path.read_bytes(), row['email_origin'], received=row['received'], period=row['period'])
+        for row in self.db.execute("SELECT id FROM files WHERE archive_state='pending' LIMIT 40").fetchall():
+            self.expand(row['id'], Budget())
+        self.verify_storage()
+        self.cleanup_retired_storage()
+        for row in self.db.execute('SELECT email_id FROM layout_queue ORDER BY attempted,rowid LIMIT 20').fetchall():
+            self.apply_queued_layout(row['email_id'])
+        for row in self.db.execute("""SELECT id FROM files WHERE state IN ('pending','unavailable','missing')
+              ORDER BY publish_attempt,rowid LIMIT 40""").fetchall():
+            self.publish(row['id'])
+        self.prune_verified_stage()
+
+    def prune_verified_stage(self):
+        # Restrict work to existing files. Do not remove archive-error or recovery input.
+        present = {path.name: path for path in self.stage.iterdir() if path.is_file() and not path.is_symlink()}
+        if not present:
+            return
+        rows = self.db.execute("""SELECT f.* FROM files f JOIN emails e ON e.id=f.email_id
+            WHERE e.parsed=1 AND f.state='stored' AND f.archive_state IN ('','done')
+             AND NOT EXISTS (SELECT 1 FROM layout_queue WHERE email_id=e.id)""")
+        for row in rows:
+            staged = present.get(row['stage_path'])
+            if staged is None:
+                continue
+            with suppress(OSError, ValueError):
+                published = self.file_path(row)
+                if not published.is_file() or digest(published) != row['sha256']:
+                    continue
+                size = staged.stat().st_size
+                original = present.get(staged.stem)
+                is_alias = original and original.is_file() and original.samefile(staged)
+                staged.unlink()
+                self.stage_size = max(0, self.stage_size - size)
+                if row['archive_state'] == 'done' and is_alias:
+                    if not self.db.execute('SELECT 1 FROM files WHERE stage_path=?', (original.name,)).fetchone():
+                        original.unlink()
+                        self.stage_size = max(0, self.stage_size - size)
+
     def retry_file(self, ident):
         item = self.file(ident)
         self.publish(ident, allow_conflict=True)
@@ -592,27 +766,29 @@ class Register:
         self.classify_file_contents(self.file(ident))
         self.update_region_evidence(item['email_id'])
 
-    def update_email(self, ident, region, period):
+    def update_email(self, ident, region, period, *, web=False):
         if region and not re.fullmatch(r'\d{2,3}', region):
             raise ValueError('Введите двух- или трёхзначный код региона')
         if period and not re.fullmatch(r'20\d\d', period):
             raise ValueError('Введите отчётный год')
-        row, files, _ = self.detail(ident)
+        row, _, _ = self.detail(ident, classify=False)
         changed = (row['region'], row['period']) != (region, period)
-        moves = self.prepare_regional_move(row, files, region) if self.regional_storage else []
         with self.db:
-            self.store_regional_paths(moves)
-            self.db.execute('UPDATE emails SET region=?,period=?,region_confirmed=1 WHERE id=?', (region, period, ident))
+            self.db.execute('UPDATE emails SET region=?,period=?,region_confirmed=1,revision=revision+1 WHERE id=?',
+                            (region, period, ident))
             if changed:
                 self.db.execute("""UPDATE files SET review='pending', report_key=NULL
-                                 WHERE email_id=? AND review='accepted'""", (ident,))
+                                 WHERE email_id=? AND review IN ('accepted','duplicate')""", (ident,))
+            if web:
+                self.db.execute('UPDATE web_letters SET completed=0 WHERE email_id=?', (ident,))
+            if self.regional_storage:
+                self.queue_layout(ident)
             self.audit('Подтверждён регион и период письма', ident,
                        {'было': [row['region'], row['period']], 'стало': [region, period]})
         if self.regional_storage:
-            with suppress(OSError, ValueError):
-                self.cleanup_retired_storage()
+            self.apply_queued_layout(ident)
 
-    def edit(self, ident, kind, direction, farm, qualifier, *, breed=None, farm_status=None):
+    def edit(self, ident, kind, direction, farm, qualifier, *, breed=None, farm_status=None, web=False):
         file = self.file(ident)
         if file['archive_state'] or file['source'] == 'original' or file['file_format'] == '.eml':
             raise ValueError('Выберите отдельный отчётный файл')
@@ -625,8 +801,15 @@ class Register:
             return
         with self.db:
             self.db.execute("""UPDATE files SET kind=?,direction=?,farm=?,qualifier=?,breed=?,farm_status=?,
-              evidence='Решение оператора',review='pending',report_key=NULL WHERE id=?""", (*after, ident))
+              evidence='Решение оператора',review='pending',report_key=NULL,form_code=? WHERE id=?""",
+                            (*after, form_code(kind, qualifier), ident))
+            if self.regional_storage and direction != file['direction']:
+                self.queue_layout(file['email_id'])
+            if web:
+                self.db.execute('UPDATE web_letters SET completed=0 WHERE email_id=?', (file['email_id'],))
             self.audit('Исправлена классификация', ident, {'было': before, 'стало': after})
+        if self.regional_storage:
+            self.apply_queued_layout(file['email_id'])
 
     @classmethod
     def review_problem(cls, row, mail):
@@ -653,7 +836,7 @@ class Register:
         if problem := self.review_problem(row, mail):
             raise ValueError(problem)
         if self.regional_reports:
-            return json.dumps([mail['region'], mail['period'], row['direction'], row['kind'], row['sha256']],
+            return json.dumps([mail['region'], mail['period'], row['direction'], row['kind'], row['form_code'], row['sha256']],
                               ensure_ascii=False)
         unique = row['id'] if row['kind'] in {'Сопроводительное письмо', 'Дополнительный материал', 'Пояснение',
                                              'Комплект приложений'} else ''
@@ -677,9 +860,9 @@ class Register:
             # Recognize accepted files saved before the regional workflow used content-based keys.
             current = self.db.execute("""SELECT f.* FROM files f
                 JOIN emails e ON e.id=f.email_id JOIN emails incoming ON incoming.id=?
-                WHERE f.review='accepted' AND f.sha256=? AND f.kind=? AND f.direction=?
+                WHERE f.review='accepted' AND f.sha256=? AND f.kind=? AND f.direction=? AND f.form_code=?
                   AND e.region=incoming.region AND e.period=incoming.period
-                ORDER BY f.rowid LIMIT 1""", (row['email_id'], row['sha256'], row['kind'], row['direction'])).fetchone()
+                ORDER BY f.rowid LIMIT 1""", (row['email_id'], row['sha256'], row['kind'], row['direction'], row['form_code'])).fetchone()
         if expected_current and (not current or current['id'] != expected_current):
             raise ValueError('Действующая редакция изменилась. Проверьте её перед заменой.')
         if current and current['id'] == ident:
@@ -749,10 +932,11 @@ class Register:
             self.db.execute("UPDATE links SET status='ignored' WHERE id=? AND status='pending'", (ident,))
             self.audit('Ссылка закрыта оператором', str(ident), {'причина': reason})
 
-    def detail(self, ident):
+    def detail(self, ident, *, classify=True):
         mail = self.db.execute('SELECT * FROM emails WHERE id=?', (ident,)).fetchone()
         files = self.db.execute('SELECT * FROM files WHERE email_id=? ORDER BY rowid', (ident,)).fetchall()
-        files = [self.file(row['id']) if self.classify_file_contents(row) else row for row in files]
+        if classify:
+            files = [self.file(row['id']) if self.classify_file_contents(row) else row for row in files]
         return mail, files, self.db.execute('SELECT * FROM links WHERE email_id=? ORDER BY id', (ident,)).fetchall()
 
     def history(self, ident):
@@ -766,7 +950,9 @@ class Register:
             "SELECT origin FROM emails WHERE origin LIKE ? AND parsed=1", (prefix + '%',))}
 
     def inbox(self):
-        return self.db.execute("""SELECT e.*,
+        web = self.db.execute("SELECT 1 FROM sqlite_master WHERE type='view' AND name='email_registry'").fetchone()
+        status = '(SELECT status FROM email_registry WHERE email_id=e.id)' if web else 'NULL'
+        return self.db.execute(f"""SELECT e.*, {status} AS registry_status,
              (SELECT count(*) FROM files f WHERE f.email_id=e.id AND f.source<>'original' AND f.archive_state='' AND f.file_format<>'.eml') AS count_files,
              (SELECT count(*) FROM files f WHERE f.email_id=e.id AND (f.state<>'stored' OR f.archive_state='issues')) AS errors,
              (SELECT count(*) FROM links l WHERE l.email_id=e.id AND l.status='pending') AS pending_links,

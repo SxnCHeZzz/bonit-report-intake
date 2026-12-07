@@ -33,10 +33,12 @@ __pycache__/
 .bonit-files.lock
 .bonit-registry/
 web-location.json
+web-location.before-local.json
 server.json
 
 # Локальные данные, инструменты и материалы разработки
-/tests/
+/tests/*
+!/tests/test_stability.py
 /docs/superpowers/
 /docs/*-intake-test-report.md
 /.xerjignore

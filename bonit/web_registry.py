@@ -7,35 +7,38 @@ import tempfile
 from contextlib import ExitStack, closing
 from pathlib import Path
 
-from .model import Register
+from .model import MARKER, Register
 from .publication import publish_exclusive
-from .settings import process_lock, saved_storage
+from .settings import process_lock
 
 FILENAME = 'register.sqlite3'
 DEFAULT_DIRECTORY = '.bonit-registry'
 
 
-def default_database(storage):
-    return storage / DEFAULT_DIRECTORY / FILENAME
+def default_database(data):
+    return data / DEFAULT_DIRECTORY / FILENAME
 
 
 def absolute(value):
     path = Path(value).expanduser()
     if not path.is_absolute():
         raise ValueError('Укажите абсолютный путь к папке на сервере')
-    return path.resolve()
+    return Path(os.path.abspath(path))
 
 
-def existing_parent(path):
-    while not path.exists() and path.parent != path:
-        path = path.parent
-    return path
+def require_local_database(database):
+    if os.name == 'nt':
+        import ctypes
+        if database.drive.startswith('\\\\') or ctypes.windll.kernel32.GetDriveTypeW(str(database.anchor)) == 4:
+            raise ValueError('Выберите локальный диск сервера для рабочей базы SQLite')
 
 
-def require_same_disk(storage, database):
-    if (os.name == 'nt' and storage.drive.casefold() != database.drive.casefold()
-            or existing_parent(storage).stat().st_dev != existing_parent(database.parent).stat().st_dev):
-        raise ValueError('Выберите папку базы на том же диске, где лежат документы')
+def database_uri(path, mode):
+    # SQLite accepts a UNC path in the path component, without a URI authority.
+    uri = path.as_uri()
+    if os.name == 'nt' and path.drive.startswith('\\\\'):
+        uri = 'file:////' + uri.removeprefix('file://')
+    return uri + '?mode=' + mode
 
 
 class RegistryUnavailable(OSError):
@@ -49,7 +52,7 @@ def read_location(database):
     if not database.is_file():
         raise RegistryUnavailable(database)
     try:
-        with closing(sqlite3.connect(database.as_uri() + '?mode=ro', uri=True, timeout=10)) as db:
+        with closing(sqlite3.connect(database_uri(database, 'ro'), uri=True, timeout=10)) as db:
             values = dict(db.execute("SELECT key,value FROM metadata WHERE key IN ('uuid','storage')"))
     except sqlite3.OperationalError as error:
         if (error.sqlite_errorcode & 0xff) != sqlite3.SQLITE_CANTOPEN:
@@ -60,12 +63,12 @@ def read_location(database):
     return values['uuid'], absolute(values['storage'])
 
 
-def write_location(path, database, identity):
+def write_location(path, database, identity, *, local=False):
     fd, filename = tempfile.mkstemp(prefix='.web-location-', dir=path.parent)
     scratch = Path(filename)
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as stream:
-            json.dump({'database': str(database), 'identity': identity}, stream, ensure_ascii=False)
+            json.dump({'database': str(database), 'identity': identity, 'local': local}, stream, ensure_ascii=False)
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(scratch, path)
@@ -103,44 +106,49 @@ class RegistryLocation:
         self.pin = data / 'web-location.json'
         self.lock = ExitStack()
         self.storage_lock = ExitStack()
+        self.locked_storage = None
         if self.pin.is_file():
             info = json.loads(self.pin.read_text(encoding='utf-8'))
             self.database = absolute(info['database'])
+            self.local = info.get('local', False)
+            if self.local:
+                require_local_database(self.database)
             self.identity, self.storage = read_location(self.database)
-            with ExitStack() as opened, ExitStack() as documents:
-                documents.enter_context(self.lock_storage(self.storage))
+            with ExitStack() as opened:
                 opened.enter_context(self.lock_database(self.database))
-                checked_identity, checked_storage = read_location(self.database)
-                if self.identity != info['identity']:
-                    raise ValueError('По сохранённому пути находится другая база реестра')
-                if (checked_identity, checked_storage) != (self.identity, self.storage):
-                    raise ValueError('Расположение реестра изменилось. Повторите запуск.')
-                require_same_disk(self.storage, self.database)
+                if (self.identity, self.storage) != read_location(self.database) or self.identity != info['identity']:
+                    raise ValueError('Расположение или идентификатор реестра изменились')
+                if not self.local:
+                    raise ValueError('Прежний реестр требует явного переноса на локальный диск. См. инструкцию обновления.')
+                self.initialize()
                 self.lock = opened.pop_all()
-                self.storage_lock = documents.pop_all()
             return
 
-        self.storage = absolute(storage or saved_storage(data))
-        self.database = default_database(self.storage)
-        legacy = data / FILENAME
+        self.local = True
+        self.storage = absolute(storage or data / 'Документы')
+        self.database = default_database(data)
+        require_local_database(self.database)
         self.database.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-        with ExitStack() as opened, ExitStack() as documents:
-            documents.enter_context(self.lock_storage(self.storage))
+        self.storage.mkdir(parents=True, exist_ok=True)
+        with ExitStack() as opened:
             opened.enter_context(self.lock_database(self.database))
             if self.database.exists():
-                self.identity, registered_storage = read_location(self.database)
-                if registered_storage != self.storage or (legacy.is_file() and read_location(legacy)[0] != self.identity):
-                    raise ValueError('В выбранном хранилище уже есть другой реестр')
-                with closing(Register(data, self.storage, database=self.database)) as register:
-                    register.verify_storage()
-            elif legacy.is_file():
-                with closing(sqlite3.connect(legacy.as_uri() + '?mode=ro', uri=True)) as source:
-                    self.identity = copy_registry(data, self.storage, self.database, schema, source)
+                self.identity, self.storage = read_location(self.database)
             else:
-                self.identity = copy_registry(data, self.storage, self.database, schema)
-            write_location(self.pin, self.database, self.identity)
+                legacy = data / FILENAME
+                if legacy.exists() or (self.storage / DEFAULT_DIRECTORY / FILENAME).exists():
+                    raise ValueError('Найдена прежняя база. Выполните явный перенос по инструкции обновления.')
+                with self.lock_storage(self.storage):
+                    self.identity = copy_registry(data, self.storage, self.database, schema)
+            self.initialize()
+            write_location(self.pin, self.database, self.identity, local=True)
             self.lock = opened.pop_all()
-            self.storage_lock = documents.pop_all()
+
+    def initialize(self):
+        with closing(Register(self.data, self.storage, database=self.database,
+                              expected_identity=self.identity, local_database=self.local,
+                              storage_guard=self.guard_storage)) as register:
+            register.db.executescript(self.schema)
 
     @staticmethod
     def lock_database(database):
@@ -150,42 +158,91 @@ class RegistryLocation:
     def lock_storage(storage):
         return process_lock(storage, filename='.bonit-files.lock', create=False)
 
+    def guard_storage(self, storage):
+        if storage != self.storage:
+            raise OSError('Папка документов изменилась во время операции')
+        try:
+            marker = storage / MARKER
+            if marker.is_symlink() or marker.read_text(encoding='ascii') != self.identity:
+                raise ValueError('Это другое хранилище. Проверьте путь')
+            if self.locked_storage != storage:
+                try:
+                    self.storage_lock.enter_context(self.lock_storage(storage))
+                except RuntimeError as error:
+                    raise OSError('Хранилище уже используется другим сервером') from error
+                self.locked_storage = storage
+        except (OSError, ValueError):
+            self.storage_lock.close()
+            self.locked_storage = None
+            raise
+
     def configure(self, register, profile, storage, directory, folder_key):
         storage = absolute(storage)
-        target = absolute(directory) / FILENAME if directory else default_database(storage)
+        target = absolute(directory) / FILENAME if directory else default_database(self.data)
+        require_local_database(target)
         if target == self.data / FILENAME:
-            raise ValueError('Выберите отдельную папку базы на диске документов')
-        require_same_disk(storage, target)
-
-        def configure_copy(copy):
-            copy.save_profile(profile, storage, folder_key=folder_key)
-
-        with ExitStack() as documents:
-            storage_changed = storage != self.storage
+            raise ValueError('Выберите отдельную папку для рабочей базы')
+        storage_changed = storage != self.storage
+        if storage_changed:
+            storage.mkdir(parents=True, exist_ok=True)
+        with ExitStack() as documents, ExitStack() as opened:
             if storage_changed:
-                storage.mkdir(parents=True, mode=0o700, exist_ok=True)
                 documents.enter_context(self.lock_storage(storage))
-            if target == self.database:
-                configure_copy(register)
-            else:
-                target.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-                require_same_disk(storage, target)
-                with ExitStack() as opened:
+            # The proposed share is guarded independently until the new configuration is committed.
+            guard = register.storage_guard
+            register.storage_guard = None
+            try:
+                if target == self.database:
+                    register.save_profile(profile, storage, folder_key=folder_key)
+                else:
+                    target.parent.mkdir(parents=True, exist_ok=True)
                     opened.enter_context(self.lock_database(target))
                     if any(target.with_name(target.name + suffix).exists() for suffix in ('', '-wal', '-shm', '-journal')):
                         raise ValueError('В этой папке уже есть база. Выберите другую папку')
-                    copy_registry(self.data, self.storage, target, self.schema, register.db, configure_copy)
-                    write_location(self.pin, target, self.identity)
-                    previous = self.lock
+                    copy_registry(self.data, self.storage, target, self.schema, register.db,
+                                  lambda copy: copy.save_profile(profile, storage, folder_key=folder_key))
+                    write_location(self.pin, target, self.identity, local=True)
+                    self.lock.close()
                     self.lock = opened.pop_all()
                     self.database = target
-                    previous.close()
+            finally:
+                register.storage_guard = guard
             self.storage = storage
             if storage_changed:
-                previous = self.storage_lock
+                self.storage_lock.close()
                 self.storage_lock = documents.pop_all()
-                previous.close()
+                self.locked_storage = storage
 
     def close(self):
         self.lock.close()
         self.storage_lock.close()
+
+
+def migrate_registry(data, target, schema):
+    """Prepare a local copy explicitly, leaving the old database and documents in place."""
+    data = absolute(data)
+    pin = data / 'web-location.json'
+    target = absolute(target)
+    require_local_database(target)
+    with process_lock(data):
+        info = json.loads(pin.read_text(encoding='utf-8'))
+        source = absolute(info['database'])
+        identity, storage = read_location(source)
+        if identity != info['identity']:
+            raise ValueError('Идентификатор реестра не совпадает с профилем')
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with RegistryLocation.lock_storage(storage), RegistryLocation.lock_database(source):
+            if target == source or any(target.with_name(target.name + suffix).exists()
+                                       for suffix in ('', '-wal', '-shm', '-journal')):
+                raise ValueError('Для рабочей базы выберите новый путь')
+            saved = pin.with_name('web-location.before-local.json')
+            if saved.exists():
+                if json.loads(saved.read_text(encoding='utf-8')) != info:
+                    raise ValueError('Сохранённый профиль прежней базы относится к другому переносу')
+            else:
+                write_location(saved, source, identity, local=info.get('local', False))
+            with closing(sqlite3.connect(database_uri(source, 'ro'), uri=True, timeout=10)) as db:
+                if copy_registry(data, storage, target, schema, db) != identity:
+                    raise ValueError('Копия получила другой идентификатор реестра')
+            write_location(pin, target, identity, local=True)
+    return target

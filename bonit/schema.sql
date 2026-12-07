@@ -43,3 +43,59 @@ CREATE TABLE IF NOT EXISTS audit (
     id INTEGER PRIMARY KEY, created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     event TEXT NOT NULL, object_id TEXT NOT NULL, payload TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS email_sources (
+    origin TEXT PRIMARY KEY NOT NULL,
+    email_id TEXT NOT NULL REFERENCES emails(id),
+    received TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS email_sources_letter ON email_sources(email_id);
+CREATE INDEX IF NOT EXISTS files_link ON files(link_id);
+CREATE INDEX IF NOT EXISTS emails_region_period ON emails(region,period);
+CREATE TABLE IF NOT EXISTS region_folders (
+    region TEXT PRIMARY KEY NOT NULL,
+    path TEXT NOT NULL UNIQUE,
+    path_key TEXT NOT NULL UNIQUE
+);
+CREATE TABLE IF NOT EXISTS layout_queue (
+    email_id TEXT PRIMARY KEY NOT NULL REFERENCES emails(id),
+    issue TEXT NOT NULL DEFAULT '',
+    attempted TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TRIGGER IF NOT EXISTS email_required_id BEFORE INSERT ON emails WHEN NEW.id IS NULL OR NEW.id=''
+BEGIN SELECT RAISE(ABORT,'Email ID required'); END;
+CREATE TRIGGER IF NOT EXISTS email_id_immutable BEFORE UPDATE OF id ON emails WHEN NEW.id IS NOT OLD.id
+BEGIN SELECT RAISE(ABORT,'Email ID is immutable'); END;
+CREATE TRIGGER IF NOT EXISTS file_insert_relations BEFORE INSERT ON files
+WHEN NEW.id IS NULL OR NEW.id=''
+ OR (NEW.link_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM links WHERE id=NEW.link_id AND email_id=NEW.email_id))
+ OR (NEW.parent_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM files WHERE id=NEW.parent_id AND email_id=NEW.email_id))
+BEGIN SELECT RAISE(ABORT,'Invalid file identity or relation'); END;
+CREATE TRIGGER IF NOT EXISTS file_update_relations BEFORE UPDATE OF id,email_id,parent_id,link_id ON files
+WHEN NEW.id IS NOT OLD.id OR NEW.email_id IS NOT OLD.email_id OR NEW.parent_id IS NOT OLD.parent_id
+ OR (NEW.link_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM links WHERE id=NEW.link_id AND email_id=NEW.email_id))
+BEGIN SELECT RAISE(ABORT,'Invalid file identity or relation'); END;
+CREATE TRIGGER IF NOT EXISTS link_owner_immutable BEFORE UPDATE OF email_id ON links WHEN NEW.email_id IS NOT OLD.email_id
+BEGIN SELECT RAISE(ABORT,'Link owner is immutable'); END;
+
+CREATE TRIGGER IF NOT EXISTS file_insert_status BEFORE INSERT ON files
+WHEN NEW.state NOT IN ('pending','stored','hold','conflict','missing','unavailable')
+ OR NEW.review NOT IN ('pending','accepted','duplicate','previous')
+ OR NEW.archive_state NOT IN ('','pending','done','issues')
+BEGIN SELECT RAISE(ABORT,'Invalid file status'); END;
+CREATE TRIGGER IF NOT EXISTS file_update_status BEFORE UPDATE OF state,review,archive_state ON files
+WHEN (NEW.state IS NOT OLD.state AND NEW.state NOT IN ('pending','stored','hold','conflict','missing','unavailable'))
+ OR (NEW.review IS NOT OLD.review AND NEW.review NOT IN ('pending','accepted','duplicate','previous'))
+ OR (NEW.archive_state IS NOT OLD.archive_state AND NEW.archive_state NOT IN ('','pending','done','issues'))
+BEGIN SELECT RAISE(ABORT,'Invalid file status'); END;
+
+CREATE TRIGGER IF NOT EXISTS file_changes_revision AFTER UPDATE ON files
+WHEN OLD.state IS NOT NEW.state OR OLD.review IS NOT NEW.review OR OLD.archive_state IS NOT NEW.archive_state
+ OR OLD.kind IS NOT NEW.kind OR OLD.direction IS NOT NEW.direction OR OLD.qualifier IS NOT NEW.qualifier
+ OR OLD.link_id IS NOT NEW.link_id OR OLD.storage_path IS NOT NEW.storage_path OR OLD.issue IS NOT NEW.issue
+BEGIN UPDATE emails SET revision=revision+1 WHERE id=NEW.email_id; END;
+CREATE TRIGGER IF NOT EXISTS file_insert_revision AFTER INSERT ON files
+BEGIN UPDATE emails SET revision=revision+1 WHERE id=NEW.email_id; END;
+CREATE TRIGGER IF NOT EXISTS link_changes_revision AFTER UPDATE ON links WHEN OLD.status IS NOT NEW.status
+BEGIN UPDATE emails SET revision=revision+1 WHERE id=NEW.email_id; END;

@@ -43,7 +43,11 @@ async function request(path, data) {
   const response = await fetch(path, config);
   const result = await response.json();
   if (response.status === 401 && path !== '/api/login' && !$('#application').hidden) location.reload();
-  if (!response.ok) throw new Error(result.error);
+  if (!response.ok) {
+    const error = new Error(result.error);
+    error.status = response.status;
+    throw error;
+  }
   return result;
 }
 
@@ -105,7 +109,10 @@ async function loadInbox() {
   renderQueue();
 }
 
+let letterRequest = 0;
 async function openLetter(id, reveal = false, preserve = false) {
+  const sequence = ++letterRequest;
+  const changed = state.letter?.id !== id;
   state.target = id;
   if (reveal) workspace.classList.add('show-letter');
   renderQueue();
@@ -117,15 +124,28 @@ async function openLetter(id, reveal = false, preserve = false) {
     letterPanel.setAttribute('aria-busy', 'false');
     return;
   }
+  if (changed) {
+    state.letter = null;
+    state.selected.clear();
+    letterPanel.innerHTML = '<p class="empty">Открываем письмо…</p>';
+  }
   try {
     const row = await request(`/api/letters/${id}`);
-    if (state.target !== id) return;
+    if (sequence !== letterRequest) return;
     if (!preserve) state.selected.clear();
     state.letter = row;
     renderLetter(preserve);
     if (reveal && matchMedia('(max-width: 730px)').matches) $('#letter-title')?.focus();
+  } catch (error) {
+    if (sequence !== letterRequest) return;
+    if (changed || error.status === 404) {
+      state.letter = null;
+      state.selected.clear();
+      letterPanel.innerHTML = `<p class="empty">${esc(error.message)}</p>`;
+    }
+    throw error;
   } finally {
-    if (state.target === id) letterPanel.setAttribute('aria-busy', 'false');
+    if (sequence === letterRequest) letterPanel.setAttribute('aria-busy', 'false');
   }
 }
 
@@ -149,11 +169,11 @@ function fileRow(file) {
   const needsReview = file.document && file.review === 'pending';
   const ready = file.state === 'stored';
   let status = file.document ? file.kind || 'Тип не определён' : 'Материал письма';
-  if (file.kind === 'Приложение' && file.qualifier) status += ` · ${file.qualifier}`;
+  if (file.form_code && file.form_code !== file.kind) status += ` · ${file.form_code}`;
   if (file.review === 'accepted') status += ' · Принят';
   if (file.review === 'duplicate') status += ' · Повтор';
   if (file.review === 'previous') status += ' · Предыдущая редакция';
-  if (!ready) status += ' · Ошибка хранения';
+  if (!ready) status += file.state === 'pending' ? ' · Ожидает записи' : ' · Ошибка хранения';
   return `<div class="file-row">
     ${needsReview && ready ? `<input type="checkbox" data-select="${file.id}" aria-label="Выбрать ${esc(file.name)}" ${state.selected.has(file.id) ? 'checked' : ''}>` : ''}
     <div class="object"><span class="object-mark" aria-hidden="true">▤</span><div class="object-copy">
@@ -163,7 +183,7 @@ function fileRow(file) {
     </div></div>
     <div class="inline-actions">
       ${ready && file.file_format === '.pdf' && file.size <= 80 * 1048576 ? `<a class="button quiet" target="_blank" rel="noopener" href="/api/files/${file.id}">Открыть PDF ↗</a>` : ''}
-      ${ready && ['.xlsx', '.xlsm', '.xls', '.csv'].includes(file.file_format) && file.size <= 80 * 1048576 ? `<a class="button quiet" href="/api/files/${file.id}/source">Скачать исходник ↓</a>` : ''}
+      ${ready && ['.xlsx', '.xlsm', '.xls', '.csv'].includes(file.file_format) && file.size <= 80 * 1048576 ? `<a class="button quiet" href="/api/files/${file.id}/source" download>Скачать исходник ↓</a>` : ''}
       ${file.document ? button(file.kind ? 'Изменить' : 'Уточнить тип', 'file-edit', file.kind ? 'quiet' : 'secondary', file.id) : ''}
       ${needsReview && ready && !file.review_problem ? button('Принять', 'file-accept', 'quiet', file.id) : ''}
       ${!ready && file.state !== 'hold' ? button('Повторить', 'file-retry', 'secondary', file.id) : ''}
@@ -200,6 +220,8 @@ function renderLetter(preserve = false) {
   }
   const needsRegion = !row.region || !row.region_confirmed;
   const blockers = [];
+  if (!row.period) blockers.push('Выберите отчётный год');
+  if (row.layout_pending) blockers.push(row.layout_issue || 'Письмо ожидает раскладки по папкам');
   if (!row.parsed) blockers.push('Письмо пока разобрано не полностью');
   if (needsRegion) blockers.push('Подтвердите регион письма');
   for (const link of row.links) {
@@ -291,10 +313,15 @@ async function settings(showMailFolders = false) {
   const slots = [...new Set([0, 5, 10, 15, 30, 60, Number(config.minutes)])].sort((a, b) => a - b);
   const form = formDialog('Настройки', `<input type="hidden" name="native_folder_picker" value="${config.native_folder_picker ? 'yes' : ''}"><h3>Хранилище</h3>
     <div class="storage-field">${field('Папка документов', 'storage', config.storage)}${button('Выбрать папку…', 'folder-open', 'secondary', 'storage')}</div>
-    <div class="storage-field">${field('Папка базы данных', 'database', config.database_default ? '' : config.database)}${button('Выбрать папку базы…', 'folder-open', 'secondary', 'database')}</div>
-    <p class="hint">База и документы хранятся на одном диске. Если оставить папку базы пустой, приложение разместит её внутри папки документов.</p>
+    <div class="storage-field">${field('Локальная папка базы данных', 'database', config.database_default ? '' : config.database)}${button('Выбрать папку базы…', 'folder-open', 'secondary', 'database')}</div>
+    <p class="hint">Документы могут храниться на сетевом диске. Папку базы укажите на локальном диске сервера или оставьте поле пустым.</p>
     <div id="storage-picker" class="storage-picker" aria-label="Выбор папки на сервере" hidden></div>
     ${config.storage_error ? `<p class="file-issue">${esc(config.storage_error)}</p>` : ''}
+    ${(config.region_choices || []).map((item) => `<div class="storage-field">
+      <label class="field">${esc(item.name)}<select name="region_folder_${esc(item.region)}">
+      ${item.folders.map((folder) => option(folder, folder, '')).join('')}</select></label>
+      ${button('Закрепить папку', 'region-folder-save', 'secondary', item.region)}</div>`).join('')}
+    ${button('Сохранить резервную копию и CSV', 'registry-backup', 'secondary')}
     <h3>Приём почты</h3>
     <div class="mail-folder-row"><div><strong>Папка почты</strong><p id="chosen-mail-folder" class="hint">${esc(config.folder || 'Папка не выбрана')}</p></div>
       ${button('Выбрать папку почты…', 'mail-folders', 'secondary')}</div>
@@ -311,7 +338,7 @@ async function settings(showMailFolders = false) {
     const response = await request('/api/settings', data);
     notice(response.storage_error || 'Настройки сохранены', Boolean(response.storage_error));
   });
-  form.elements.database.placeholder = 'В папке документов';
+  form.elements.database.placeholder = 'Локальная папка профиля';
   const slider = form.querySelector('#mail-frequency');
   slider.addEventListener('input', () => {
     const minutes = slots[Number(slider.value)];
@@ -423,7 +450,16 @@ function closeFolder() {
 
 async function mutate(action, data, message) {
   const id = state.letter.id;
-  const result = await request(`/api/letters/${id}/${action}`, data);
+  let result;
+  try {
+    result = await request(`/api/letters/${id}/${action}`, { ...data, revision: state.letter.revision });
+  } catch (error) {
+    if ((error.status === 409 || error.status === 404) && state.target === id) {
+      await loadInbox().catch(() => {});
+      if (state.target === id) await openLetter(id, false, true).catch(() => {});
+    }
+    throw error;
+  }
   await loadInbox();
   if (state.target === id) await openLetter(id, false, true);
   if (message) notice(message);
@@ -490,7 +526,7 @@ async function updateMailStatus(show = false) {
   indicator.querySelector('span').textContent = { idle: state.catalog.admin ? 'Подключить почту' : 'Локальный реестр',
     'choose-folder': 'Почта подключена',
     running: 'Проверяем почту', done: 'Почта проверена', error: 'Ошибка почты' }[info.state];
-  indicator.title = [info.message, ...(info.issues || [])].join('\n');
+  indicator.title = [info.message, info.storage_issue, ...(info.issues || [])].filter(Boolean).join('\n');
   $('#check').disabled = info.state === 'running';
   $('#mail-history').disabled = info.state === 'running';
   if ((show || info.state !== state.mailStatus) && ['done', 'error'].includes(info.state)) await loadInbox();
@@ -499,6 +535,15 @@ async function updateMailStatus(show = false) {
 }
 
 const actions = {
+  'region-folder-save': async (region) => {
+    const folder = $('#dialog form').elements[`region_folder_${region}`].value;
+    await request('/api/region-folder', { region, folder });
+    notice('Папка закреплена. Приложение продолжит раскладку.');
+  },
+  'registry-backup': async () => {
+    const result = await request('/api/registry-backup', {});
+    notice(`Сохранено в папке «Реестр отчётности»: ${result.name}`);
+  },
   'folder-open': async (name) => {
     const form = $('#dialog form');
     const path = form.elements[name].value.trim() || form.elements.storage.value.trim();
@@ -575,8 +620,8 @@ const actions = {
   'file-edit': (id) => {
     const file = state.letter.files.find((row) => row.id === id);
     const reportForms = state.catalog.report_forms || [];
-    const selectedKind = file.kind === 'Приложение' && reportForms.includes(file.qualifier)
-      ? `form:${file.qualifier}` : file.kind;
+    const selectedKind = file.kind === 'Приложение' && reportForms.includes(file.form_code)
+      ? `form:${file.form_code}` : file.kind;
     formDialog('Классификация документа', `<p class="hint">${esc(file.name)}</p>
       <label class="field">Тип документа<select name="kind" required>${option('', 'Выберите тип', selectedKind)}
       <optgroup label="Материалы отчёта">${state.catalog.kinds.map((kind) => option(kind, kind, selectedKind)).join('')}</optgroup>

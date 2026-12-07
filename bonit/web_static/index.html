@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Приём отчётности</title>
+  <link rel="icon" href="/favicon.ico?v=2" type="image/vnd.microsoft.icon">
   <link rel="stylesheet" href="/app.css">
   <script src="/app.js" defer></script>
 </head>
@@ -34,7 +35,8 @@
     <section class="heading" aria-labelledby="page-title">
       <div><h1 id="page-title">Входящие</h1><p>Письма, вложения и документы по регионам</p></div>
       <div class="heading-actions">
-        <a class="button secondary" href="/api/register.csv">Скачать реестр CSV</a>
+        <a class="button secondary" href="/api/email-registry.csv" download>Реестр писем CSV</a>
+        <a class="button secondary" href="/api/file-registry.csv" download>Реестр файлов CSV</a>
         <button class="button secondary" id="import" type="button" hidden><span aria-hidden="true">↑</span> Импорт EML</button>
         <button class="button secondary" id="mail-history" type="button" hidden>Загрузить письма за период</button>
         <button class="button primary" id="check" type="button" hidden><span aria-hidden="true">↻</span> Проверить почту</button>
@@ -47,7 +49,7 @@
           <div class="queue-title"><h2>Письма</h2><span id="queue-count" class="count"></span></div>
           <label class="search"><span aria-hidden="true">⌕</span><input id="search" type="search" placeholder="Поиск по письмам" aria-label="Поиск по письмам"></label>
           <div class="filters">
-            <select id="status" aria-label="Статус письма"><option value="all">Все статусы</option><option value="action">К обработке</option><option value="cloud">Ожидают файлы</option><option value="done">Обработаны</option><option value="error">Ошибки</option></select>
+            <select id="status" aria-label="Статус письма"><option value="all">Все статусы</option><option value="action">К обработке</option><option value="cloud">Ожидают файлы</option><option value="storage_pending">Ожидают записи или раскладки</option><option value="done">Обработаны</option><option value="error">Ошибки</option></select>
             <select id="region-filter" aria-label="Регион письма"><option value="all">Все регионы</option></select>
           </div>
         </div>

@@ -20,6 +20,8 @@ jobs:
         with:
           python-version: '3.13.17'
           architecture: x64
+      - name: Run registry and storage regressions
+        run: python -m unittest discover -s tests -p test_stability.py -v
       - name: Bundle the application and its dependencies
         shell: pwsh
         run: |
@@ -40,35 +42,32 @@ jobs:
           $pythonLicense = python -c "import sys; from pathlib import Path; print(Path(sys.base_prefix) / 'LICENSE.txt')"
           Copy-Item $pythonLicense "$licenses\Python.txt"
 
-          python -m PyInstaller --noconfirm --clean --onedir --windowed --name Bonit `
+          python -m PyInstaller --noconfirm --clean --onedir --windowed --name Bonit --icon bonit/web_static/bonit.ico `
             --paths . --copy-metadata pypdf `
-            --add-data 'bonit/schema.sql:bonit' --add-data 'bonit/web_static:bonit/web_static' `
+            --add-data 'bonit/schema.sql:bonit' --add-data 'bonit/register_views.sql:bonit' --add-data 'bonit/web_static:bonit/web_static' `
             --add-data "${native}\bin:bonit/native" --add-data "${licenses}:licenses" `
             packaging/windows/start.py
       - name: Build the setup program
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          $version = '0.0.0'
+          $version = '0.2.3'
+          $preview = @('/DPreviewBuild')
           if ($env:GITHUB_REF_TYPE -eq 'tag') {
             if ($env:GITHUB_REF_NAME -notmatch '^v(\d+\.\d+\.\d+)$') { throw 'Expected a vX.Y.Z tag' }
             $version = $Matches[1]
+            $preview = @()
           }
           $compiler = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
                         "$env:ProgramFiles\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
           if (-not $compiler) { throw 'Inno Setup is missing from the runner' }
-          & $compiler "/DBuildVersion=$version" packaging/windows/installer.iss
+          & $compiler "/DBuildVersion=$version" @preview packaging/windows/installer.iss
       - name: Record the installer checksum
         shell: pwsh
         run: |
           $file = Get-Item 'dist\installer\Bonit-Setup-x64.exe'
           $hash = (Get-FileHash $file -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  $($file.Name)" | Set-Content "$($file.FullName).sha256" -Encoding ascii
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          path: dist/installer/Bonit-Setup-x64.*
-          name: Bonit-Setup-x64
-          if-no-files-found: error
       - name: Verify installation and the desktop shortcut
         shell: pwsh
         run: |
@@ -139,7 +138,7 @@ jobs:
               }
             }
             if ($health.app -ne 'bonit-report-intake') { throw 'The installed application did not start' }
-            foreach ($path in @('/', '/app.css', '/app.js')) {
+            foreach ($path in @('/', '/app.css', '/app.js', '/favicon.ico')) {
               $response = Invoke-WebRequest "http://127.0.0.1:18765$path" -TimeoutSec 5
               if (-not $response.Content) { throw "Missing web content at $path" }
             }
@@ -156,26 +155,18 @@ jobs:
               $files = $detail.files | Select-Object name,state,archive_state,issue | ConvertTo-Json -Compress
               throw "The packaged application could not extract the 7z attachment: $files"
             }
-            $region = @{ region = '13'; period = '2025'; previous = @($detail.region, $detail.period) } | ConvertTo-Json
+            $region = @{ region = '13'; period = '2025'; previous = @($detail.region, $detail.period); revision = $detail.revision } | ConvertTo-Json
             Invoke-RestMethod "http://127.0.0.1:18765/api/letters/$($letter.id)/region" -Method Post `
               -Headers $headers -ContentType 'application/json' -Body $region -WebSession $session | Out-Null
-            $export = Invoke-WebRequest 'http://127.0.0.1:18765/api/register.csv' -WebSession $session
+            $export = Invoke-WebRequest 'http://127.0.0.1:18765/api/file-registry.csv' -WebSession $session
             if ($export.Content -notlike '*13 — Мордовия*' -or $export.Content -notlike '*Из архивов/проверка.txt*') {
               throw 'The packaged application did not export the regional storage paths'
             }
           } finally {
             if (-not $server.HasExited) { Stop-Process -Id $server.Id }
           }
-      - name: Publish the installer
-        if: github.ref_type == 'tag'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: pwsh
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          gh release create $env:GITHUB_REF_NAME 'dist/installer/Bonit-Setup-x64.exe' `
-            'dist/installer/Bonit-Setup-x64.exe.sha256' --verify-tag `
-            --title "Приём отчётности $env:GITHUB_REF_NAME" `
-            --notes 'Установщик для Windows x64 со встроенным Python. Запуск из меню «Пуск» или с ярлыка на рабочем столе.'
-    permissions:
-      contents: write
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/installer/Bonit-Setup-x64.*
+          name: Bonit-Setup-x64
+          if-no-files-found: error
