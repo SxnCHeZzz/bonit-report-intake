@@ -1,6 +1,7 @@
 import re
 from email import policy
-from email.parser import BytesParser
+from email.parser import BytesHeaderParser, BytesParser
+from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from urllib.parse import urlsplit
 
@@ -66,6 +67,21 @@ class MessageHTML(HTMLParser):
             url, classes, chunks = self.anchor
             self.links.append((url, classes, ' '.join(''.join(chunks).split())))
             self.anchor = None
+
+
+def eml_received(raw):
+    headers = BytesHeaderParser(policy=policy.default).parsebytes(raw)
+    for header in headers.get_all('Received', []):
+        _, separator, date = str(header).rpartition(';')
+        if not separator:
+            continue
+        try:
+            received = parsedate_to_datetime(date.strip())
+        except (ValueError, TypeError, OverflowError):
+            continue
+        if received.utcoffset() is not None:
+            return received.isoformat()
+    return ''
 
 
 def parse_email(raw):

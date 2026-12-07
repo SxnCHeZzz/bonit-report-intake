@@ -15,8 +15,35 @@ class LayoutConflict(ValueError):
     pass
 
 
+WINDOWS_RESERVED = re.compile(r'(?i)CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³]')
+WINDOWS_FORBIDDEN = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+def windows_units(value):
+    return len(value.encode('utf-16-le')) // 2
+
+
+def windows_reserved(value):
+    return bool(WINDOWS_RESERVED.fullmatch(value.split('.', 1)[0].rstrip(' ')))
+
+
+def valid_windows_component(value):
+    return (bool(value) and windows_units(value) <= 255 and value == value.rstrip(' .')
+            and not WINDOWS_FORBIDDEN.search(value) and not windows_reserved(value))
+
+
 def path_key(value):
+    value = '/'.join(part.rstrip(' .') for part in value.replace('\\', '/').split('/'))
     return unicodedata.normalize('NFC', value).casefold()
+
+
+def extended_windows_path(value):
+    if value.startswith('\\\\?\\'):
+        return value
+    if value.startswith('\\\\'):
+        return '\\\\?\\UNC\\' + value[2:]
+    return '\\\\?\\' + value
+
 
 
 def normalized(value):

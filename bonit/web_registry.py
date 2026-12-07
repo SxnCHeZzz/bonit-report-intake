@@ -4,6 +4,7 @@ import json
 import os
 import sqlite3
 import tempfile
+import threading
 from contextlib import ExitStack, closing
 from pathlib import Path
 
@@ -106,6 +107,7 @@ class RegistryLocation:
         self.pin = data / 'web-location.json'
         self.lock = ExitStack()
         self.storage_lock = ExitStack()
+        self.storage_guard_lock = threading.RLock()
         self.locked_storage = None
         if self.pin.is_file():
             info = json.loads(self.pin.read_text(encoding='utf-8'))
@@ -159,22 +161,23 @@ class RegistryLocation:
         return process_lock(storage, filename='.bonit-files.lock', create=False)
 
     def guard_storage(self, storage):
-        if storage != self.storage:
-            raise OSError('Папка документов изменилась во время операции')
-        try:
-            marker = storage / MARKER
-            if marker.is_symlink() or marker.read_text(encoding='ascii') != self.identity:
-                raise ValueError('Это другое хранилище. Проверьте путь')
-            if self.locked_storage != storage:
-                try:
-                    self.storage_lock.enter_context(self.lock_storage(storage))
-                except RuntimeError as error:
-                    raise OSError('Хранилище уже используется другим сервером') from error
-                self.locked_storage = storage
-        except (OSError, ValueError):
-            self.storage_lock.close()
-            self.locked_storage = None
-            raise
+        with self.storage_guard_lock:
+            if storage != self.storage:
+                raise OSError('Папка документов изменилась во время операции')
+            try:
+                marker = storage / MARKER
+                if marker.is_symlink() or marker.read_text(encoding='ascii') != self.identity:
+                    raise ValueError('Это другое хранилище. Проверьте путь')
+                if self.locked_storage != storage:
+                    try:
+                        self.storage_lock.enter_context(self.lock_storage(storage))
+                    except RuntimeError as error:
+                        raise OSError('Хранилище уже используется другим сервером') from error
+                    self.locked_storage = storage
+            except (OSError, ValueError):
+                self.storage_lock.close()
+                self.locked_storage = None
+                raise
 
     def configure(self, register, profile, storage, directory, folder_key):
         storage = absolute(storage)
@@ -199,6 +202,19 @@ class RegistryLocation:
                     opened.enter_context(self.lock_database(target))
                     if any(target.with_name(target.name + suffix).exists() for suffix in ('', '-wal', '-shm', '-journal')):
                         raise ValueError('В этой папке уже есть база. Выберите другую папку')
+                    backup_dir = self.data / 'резервные-копии-переноса'
+                    backup_dir.mkdir(mode=0o700, exist_ok=True)
+                    with tempfile.NamedTemporaryFile(dir=backup_dir, suffix='.sqlite3', delete=False) as handle:
+                        backup_path = Path(handle.name)
+                    try:
+                        with closing(sqlite3.connect(backup_path)) as backup:
+                            register.db.backup(backup)
+                            if backup.execute('PRAGMA integrity_check').fetchone()[0] != 'ok' or backup.execute(
+                                    'PRAGMA foreign_key_check').fetchone():
+                                raise OSError('Резервная копия базы не прошла проверку')
+                    except BaseException:
+                        backup_path.unlink(missing_ok=True)
+                        raise
                     copy_registry(self.data, self.storage, target, self.schema, register.db,
                                   lambda copy: copy.save_profile(profile, storage, folder_key=folder_key))
                     write_location(self.pin, target, self.identity, local=True)

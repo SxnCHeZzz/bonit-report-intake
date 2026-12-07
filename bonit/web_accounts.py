@@ -19,6 +19,10 @@ SCHEMA = '''
 CREATE TABLE IF NOT EXISTS local_admin (
     id INTEGER PRIMARY KEY CHECK(id=1), email TEXT NOT NULL, salt BLOB NOT NULL, hash TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS users (
+    login TEXT PRIMARY KEY, salt BLOB NOT NULL, hash TEXT NOT NULL, admin INTEGER NOT NULL,
+    all_regions INTEGER NOT NULL, regions TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1
+);
 CREATE TABLE IF NOT EXISTS sessions (
     token TEXT PRIMARY KEY, login TEXT NOT NULL, account_version TEXT NOT NULL, expires INTEGER NOT NULL
 );
@@ -30,9 +34,10 @@ class Operator:
     name: str
     regions: frozenset[str] = frozenset()
     admin: bool = False
+    all_regions: bool = False
 
     def sees(self, region):
-        return self.admin or region in self.regions
+        return self.admin or self.all_regions or region in self.regions
 
 
 def password_hash(password, salt):
@@ -40,8 +45,8 @@ def password_hash(password, salt):
 
 
 def new_hash(password):
-    if not 12 <= len(password) <= 256:
-        raise ValueError('Укажите пароль длиной от 12 до 256 символов')
+    if not 6 <= len(password) <= 256:
+        raise ValueError('Укажите пароль длиной от 6 до 256 символов')
     salt = secrets.token_bytes(16)
     return salt, password_hash(password, salt)
 
@@ -65,7 +70,7 @@ def load_accounts(path):
         regions = frozenset(config.get('regions', []))
         if not all(isinstance(code, str) and re.fullmatch(r'[0-9]{2,3}', code) for code in regions):
             raise ValueError('Коды регионов в конфигурации должны быть строками из 2–3 цифр')
-        accounts[name] = (Operator(name, regions, config.get('admin') is True), bytes.fromhex(salt), expected)
+        accounts[name] = (Operator(name, regions, config.get('admin') is True, config.get('all_regions') is True), bytes.fromhex(salt), expected)
     if not any(operator.admin for operator, _, _ in accounts.values()):
         raise ValueError('Назначьте хотя бы одного администратора')
     return accounts
@@ -80,13 +85,29 @@ def session_digest(value):
     return hashlib.sha256(value.encode()).hexdigest()
 
 
+def has_managed_users(data):
+    path = data / 'web-access.sqlite3'
+    if not path.is_file():
+        return False
+    with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)) as db:
+        return bool(db.execute("SELECT 1 FROM sqlite_master WHERE name='users' AND type='table'").fetchone()
+                    and db.execute('SELECT 1 FROM users LIMIT 1').fetchone())
+
+
 class SessionStore:
     def __init__(self, data, accounts):
         self.path = Path(data) / 'web-access.sqlite3'
-        self.accounts = accounts
         self.path.touch(mode=0o600, exist_ok=True)
         with self.connect() as db:
             db.executescript(SCHEMA)
+            db.execute('BEGIN IMMEDIATE')
+            if not db.execute('SELECT 1 FROM users LIMIT 1').fetchone():
+                if accounts is not None:
+                    db.executemany('INSERT INTO users VALUES (?,?,?,?,?,?,1)',
+                                   ((name, salt, digest, op.admin, op.all_regions, json.dumps(sorted(op.regions)))
+                                    for name, (op, salt, digest) in accounts.items()))
+                else:
+                    db.execute("INSERT INTO users SELECT email,salt,hash,1,1,'[]',1 FROM local_admin")
 
     @contextmanager
     def connect(self):
@@ -94,29 +115,79 @@ class SessionStore:
             yield db
 
     def needs_setup(self):
-        if self.accounts is not None:
-            return False
         with self.connect() as db:
-            return db.execute('SELECT 1 FROM local_admin').fetchone() is None
+            return db.execute('SELECT 1 FROM users LIMIT 1').fetchone() is None
 
     def create_admin(self, email, password):
-        if self.accounts is not None:
-            raise PermissionError('Учётные записи уже настроены')
         email = email.strip().casefold()
         if len(email) > 254 or not EMAIL.fullmatch(email):
             raise ValueError('Введите адрес электронной почты')
         salt, value = new_hash(password)
         with self.connect() as db:
-            result = db.execute('INSERT OR IGNORE INTO local_admin VALUES (1,?,?,?)', (email, salt, value))
-            if result.rowcount != 1:
+            db.execute('BEGIN IMMEDIATE')
+            if db.execute('SELECT 1 FROM users LIMIT 1').fetchone():
                 raise PermissionError('Администратор уже создан. Войдите в свою учётную запись.')
-        return Operator(email, admin=True)
+            db.execute("INSERT INTO users VALUES (?,?,?,1,1,'[]',1)", (email, salt, value))
+        return Operator(email, admin=True, all_regions=True)
 
     def account(self, db, name):
-        if self.accounts is not None:
-            return self.accounts.get(name)
-        row = db.execute('SELECT salt,hash FROM local_admin WHERE email=?', (name,)).fetchone()
-        return (Operator(name, admin=True), *row) if row else None
+        row = db.execute('SELECT salt,hash,admin,all_regions,regions FROM users WHERE login=? AND enabled=1',
+                         (name,)).fetchone()
+        if row:
+            salt, digest, admin, all_regions, regions = row
+            return Operator(name, frozenset(json.loads(regions)), bool(admin), bool(all_regions)), salt, digest
+        return None
+
+    def users(self):
+        with self.connect() as db:
+            return [{'login': name, 'admin': bool(admin), 'all_regions': bool(all_regions),
+                     'regions': json.loads(regions), 'enabled': bool(enabled)}
+                    for name, admin, all_regions, regions, enabled in db.execute(
+                        'SELECT login,admin,all_regions,regions,enabled FROM users ORDER BY login')]
+
+    def save_user(self, data, allowed_regions):
+        name = data.get('login')
+        if not isinstance(name, str):
+            raise ValueError('Укажите логин или электронную почту')
+        name = name.strip().casefold()
+        if len(name) > 254 or not (LOGIN.fullmatch(name) or EMAIL.fullmatch(name)):
+            raise ValueError('Укажите логин или электронную почту')
+        admin, all_regions, enabled = (data.get(key) for key in ('admin', 'all_regions', 'enabled'))
+        if not all(isinstance(value, bool) for value in (admin, all_regions, enabled)):
+            raise ValueError('Укажите роль и состояние пользователя')
+        regions = data.get('regions')
+        if not isinstance(regions, list) or not all(isinstance(code, str) and code in allowed_regions for code in regions):
+            raise ValueError('Выберите регионы из справочника')
+        regions = json.dumps(sorted(set(regions)))
+        password = data.get('password', '')
+        if not isinstance(password, str):
+            raise ValueError('Введите пароль')
+        credentials = new_hash(password) if password else None
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            previous = db.execute('SELECT salt,hash,admin,all_regions,regions,enabled FROM users WHERE login=?',
+                                  (name,)).fetchone()
+            if previous is None and not credentials:
+                raise ValueError('Введите пароль для нового пользователя')
+            if previous and previous[2] and previous[5] and not (admin and enabled):
+                if not db.execute('SELECT 1 FROM users WHERE admin=1 AND enabled=1 AND login<>?', (name,)).fetchone():
+                    raise ValueError('Нельзя отключить или изменить роль последнего администратора')
+            updated = (*(credentials or previous[:2]), admin, all_regions, regions, enabled)
+            if updated != previous:
+                db.execute('INSERT OR REPLACE INTO users VALUES (?,?,?,?,?,?,?)', (name, *updated))
+                db.execute('DELETE FROM sessions WHERE login=?', (name,))
+        return name
+
+    def change_password(self, name, current, password):
+        if not isinstance(current, str) or not isinstance(password, str) or len(current) > 256:
+            raise ValueError('Введите текущий и новый пароли')
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            record = self.account(db, name)
+            if not record or not hmac.compare_digest(password_hash(current, record[1]), record[2]):
+                raise PermissionError('Текущий пароль неверен')
+            db.execute('UPDATE users SET salt=?,hash=? WHERE login=?', (*new_hash(password), name))
+            db.execute('DELETE FROM sessions WHERE login=?', (name,))
 
     def sign_in(self, name, password):
         if len(password) > 256 or len(name) > 254:

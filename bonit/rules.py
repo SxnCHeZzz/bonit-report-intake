@@ -60,7 +60,35 @@ def reporting_period(subject, body):
     return next(iter(years)) if len(years) == 1 else ''
 
 
+FOLDER_TYPES = {
+    'коды районов': 'Коды районов',
+    'коды хозяйств': 'Коды хозяйств',
+    'коды районов и хозяйств': 'Коды районов и хозяйств',
+    'региональный свод': 'Региональный свод',
+    'региональные своды': 'Региональный свод',
+    'сопроводительные письма': 'Сопроводительное письмо',
+    'справки о бд': 'Справка о БД',
+}
+CONFLICTING_PATH = 'Название файла и исходные папки указывают на разные типы'
+DB_YEAR = r'(?:[ _-]+20[0-9]{2}(?:[-.][0-9]{2}[-.][0-9]{2})?)?'
+
+
 def classify(name, path):
+    kind, direction, farm, qualifier, evidence = classify_name(name, path)
+    if evidence == 'Архивная или служебная копия':
+        return kind, direction, farm, qualifier, evidence
+    if not name.casefold().endswith(('.pdf', '.xls', '.xlsx', '.xlsm', '.csv')):
+        return kind, direction, farm, qualifier, evidence
+    folders = {' '.join(normalized(part).replace('_', ' ').split()) for part in path.split('/')[:-1]}
+    suggestions = {FOLDER_TYPES[folder] for folder in folders if folder in FOLDER_TYPES}
+    if len(suggestions | ({kind} if kind else set())) > 1:
+        return '', direction, '', '', CONFLICTING_PATH
+    if not kind and suggestions:
+        return next(iter(suggestions)), direction, '', '', 'Однозначное название исходной папки'
+    return kind, direction, farm, qualifier, evidence
+
+
+def classify_name(name, path):
     key = normalized(name)
     context = normalized(path)
     direction = ''
@@ -97,9 +125,9 @@ def classify(name, path):
         kind = 'Региональный свод'
     elif 'spravka' in key or re.search(r'справка.*(?:баз|бд)', key):
         kind = 'Справка о БД'
-    elif key == 'selex.fdb':
+    elif re.fullmatch(rf'(?:selex|селекс|сэлекс){DB_YEAR}\.fdb', key):
         kind, direction = 'Селэкс — молочный скот', 'молочный'
-    elif key == 'beef.fdb':
+    elif re.fullmatch(rf'(?:beef|мясплем){DB_YEAR}\.fdb', key):
         kind, direction = 'Селэкс — мясной скот', 'мясной'
     elif 'зоотехнические отчеты' in context:
         kind = 'Зоотехнический отчёт'

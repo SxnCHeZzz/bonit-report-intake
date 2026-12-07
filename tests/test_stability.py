@@ -21,10 +21,11 @@ from urllib.request import HTTPCookieProcessor, Request, build_opener
 
 from bonit.appendices import classify_content, sheet_type, tokens
 from bonit.archives import ArchiveError, Budget, checked_path
+from bonit.layout import extended_windows_path
 from bonit.model import MARKER, Register, effective_format, safe_name
 from bonit.register_export import atomic_output, export_csv, publish_snapshot
-from bonit.rules import suggested_region
-from bonit.web import SCHEMA, Workspace
+from bonit.rules import classify, suggested_region
+from bonit.web import SCHEMA, OperatorRegister, Workspace
 from bonit.web_accounts import load_accounts, new_hash
 from bonit.web_registry import RegistryLocation, migrate_registry
 
@@ -34,6 +35,22 @@ class InterruptedMove(BaseException):
 
 
 class FinalRulesTests(unittest.TestCase):
+    def test_windows_names_remain_safe_after_truncation(self):
+        self.assertEqual(safe_name('я' * 64 + ' ещё'), 'я' * 64)
+        self.assertEqual(safe_name('я' * 64 + '.ещё')[-1], 'я')
+        self.assertEqual(safe_name('CON.txt'), '_CON.txt')
+        self.assertEqual(safe_name('LPT¹'), '_LPT¹')
+        self.assertEqual(safe_name('документ?.pdf'), 'документ_.pdf')
+
+    def test_parent_folders_and_known_database_names_are_conservative(self):
+        self.assertEqual(classify('лист.xls', 'Пакет/Коды районов/лист.xls')[0], 'Коды районов')
+        self.assertEqual(classify('лист.pdf', 'Пакет/Коды районов/Коды хозяйств/лист.pdf')[0], '')
+        self.assertEqual(classify('справка о БД.pdf', 'Пакет/Коды районов/справка о БД.pdf')[0], '')
+        self.assertEqual(classify('Селекс-2025-12-01.fdb', 'Пакет/Селекс-2025-12-01.fdb')[0],
+                         'Селэкс — молочный скот')
+        self.assertEqual(classify('неизвестно.fdb', 'Пакет/неизвестно.fdb')[0], '')
+        self.assertTrue(extended_windows_path(r'\\server\share').endswith(r'UNC\server\share'))
+
     def test_scoped_region_signals_and_conflicts(self):
         self.assertEqual(suggested_region('Re: 16. Не хватает отчётов', [])[0], '16')
         self.assertEqual(suggested_region('Re: 4 Р. Алтай', [])[0], '04')
@@ -119,6 +136,91 @@ class RegistryStabilityTests(unittest.TestCase):
         return closing(Register(self.profile, self.documents, database=location.database,
                                 expected_identity=location.identity, local_database=True,
                                 regional_storage=True, storage_guard=location.guard_storage))
+
+    def test_manual_directory_paths_preserve_distinct_files_and_retries(self):
+        source = self.root / 'supplement.txt'
+        source.write_bytes(b'fixture')
+        with self.open_register(self.open_location()) as register:
+            ident = register.ingest(message(), 'eml:folder-test', region='12', period='2025')
+            first = register.add_manual(ident, source, name='лист.txt', relative_name='Пакет/Первая/лист.txt')
+            second = register.add_manual(ident, source, name='лист.txt', relative_name='Пакет/Вторая/лист.txt')
+            again = register.add_manual(ident, source, name='лист.txt', relative_name='Пакет/Первая/лист.txt')
+            self.assertEqual(first, again)
+            self.assertNotEqual(first, second)
+            one, two = register.file(first), register.file(second)
+            self.assertEqual(one['relative_name'], 'Пакет/Первая/лист.txt')
+            self.assertNotEqual(one['storage_path'], two['storage_path'])
+            self.assertEqual(register.file_path(one).read_bytes(), register.file_path(two).read_bytes())
+            with self.assertRaises(ValueError):
+                register.add_manual(ident, source, name='лист.txt', relative_name='../лист.txt')
+
+    def test_long_windows_paths_and_case_collisions_keep_unique_documents(self):
+        storage = self.root / ('x' * 170)
+        location = RegistryLocation(self.profile, storage, SCHEMA)
+        self.addCleanup(location.close)
+        source = self.root / 'document.txt'
+        source.write_bytes(b'fixture')
+        with closing(Register(self.profile, storage, database=location.database,
+                              expected_identity=location.identity, local_database=True,
+                              regional_storage=True, storage_guard=location.guard_storage)) as register:
+            mail = EmailMessage()
+            mail['Subject'] = '№ исправление длинного пути ' + 'Ж' * 70
+            mail.set_content('Данные проверки')
+            ident = register.ingest(mail.as_bytes(), 'eml:long-026', region='12', period='2025')
+            first = register.add_manual(ident, source, name='Я' * 70 + '.txt', relative_name='первый/'+'Я' * 70 + '.txt')
+            second = register.add_manual(ident, source, name='я' * 70 + '.txt', relative_name='второй/'+'я' * 70 + '.txt')
+            files = [register.file(first), register.file(second)]
+            self.assertTrue(all(row['state'] == 'stored' for row in files))
+            self.assertNotEqual(files[0]['storage_path'].casefold(), files[1]['storage_path'].casefold())
+            self.assertGreater(len(str(register.file_path(files[0]))), 260)
+            self.assertTrue(all(register.file_path(row).read_bytes() == b'fixture' for row in files))
+
+    def test_retry_repairs_legacy_trailing_space_only_after_verified_copy(self):
+        location = self.open_location()
+        with self.open_register(location) as register:
+            for region, subject in [('03', 'Бурятия за 2025 год по'), ('18', 'Удмуртия ссылка на яндекс')]:
+                email = EmailMessage()
+                prefix = subject + 'я' * (64 - len(subject))
+                email['Subject'] = prefix + ' продолжение'
+                email.set_content('Данные проверки')
+                raw = email.as_bytes()
+                ident = register.ingest(raw, 'eml:legacy-'+region, region=region, period='2025')
+                original = register.detail(ident, classify=False)[1][0]
+                self.assertEqual(original['state'], 'stored')
+                existing = register.file_path(original)
+                existing.unlink()  # The legacy profile has only its verified copy in the staging area.
+                folder = register.db.execute('SELECT name FROM letter_folders WHERE email_id=?', (ident,)).fetchone()[0]
+                legacy = original['storage_path'].replace('/'+folder+'/', '/'+folder+' /')
+                with register.db:
+                    register.db.execute('UPDATE letter_folders SET name=?,name_key=? WHERE email_id=?',
+                                        (folder+' ', folder.casefold()+' ', ident))
+                    register.db.execute("UPDATE files SET storage_path=?,state='pending' WHERE id=?",
+                                        (legacy, original['id']))
+                with patch.object(Register, 'copy_to_storage', side_effect=OSError('Пробный отказ записи')):
+                    register.retry_file(original['id'])
+                    self.assertEqual(register.file(original['id'])['storage_path'], legacy)
+                register.retry_file(original['id'])
+                repaired = register.file(original['id'])
+                self.assertEqual((repaired['email_id'], repaired['sha256']), (ident, original['sha256']))
+                self.assertEqual(repaired['state'], 'stored')
+                self.assertNotEqual(repaired['storage_path'], legacy)
+                self.assertEqual(register.file_path(repaired).read_bytes(), raw)
+                self.assertEqual(len(register.detail(ident, classify=False)[1]), 1)
+            self.assertEqual(register.db.execute('PRAGMA foreign_key_check').fetchall(), [])
+
+    def test_eml_records_receipt_only_when_received_header_has_a_date(self):
+        dated = self.root / 'dated.eml'
+        dated.write_bytes(b'Received: by test; invalid\r\n'
+                          b'Received: from local by test; Fri, 4 Dec 2026 10:01:00 +0300\r\n'
+                          + message())
+        undated = self.root / 'undated.eml'
+        undated.write_bytes(b'Date: Fri, 4 Dec 2026 10:00:00 +0300\r\n' + message())
+        with self.open_register(self.open_location()) as register:
+            first = register.import_eml(dated, period='2025')
+            second = register.import_eml(undated, period='2025')
+            received = register.db.execute('SELECT received FROM emails WHERE id=?', (first,)).fetchone()[0]
+            self.assertEqual(received, '2026-12-04T10:01:00+03:00')
+            self.assertEqual(register.db.execute('SELECT received FROM emails WHERE id=?', (second,)).fetchone()[0], '')
 
     def test_exact_imap_eml_match_preserves_sources_and_rejects_mismatched_message_id(self):
         location = self.open_location()
@@ -277,7 +379,7 @@ class RegistryStabilityTests(unittest.TestCase):
         stop = SimpleNamespace(cycles=0)
         stop.is_set = lambda: stop.cycles >= 3
         stop.wait = lambda _: setattr(stop, 'cycles', stop.cycles + 1)
-        server = SimpleNamespace(stop=stop, lock=threading.RLock(), register=lambda: self.open_register(location))
+        server = SimpleNamespace(import_lock=threading.RLock(),stop=stop, lock=threading.RLock(), register=lambda: self.open_register(location))
         attempts = 0
 
         def first_snapshot_fails(register):
@@ -328,6 +430,192 @@ class RegistryStabilityTests(unittest.TestCase):
             self.assertEqual(db.execute('SELECT email_id,received FROM email_sources').fetchone(),
                              ('email', 'old date'))
             self.assertEqual(db.execute('PRAGMA foreign_key_check').fetchall(), [])
+
+    def test_complete_confirms_ready_documents_without_partial_acceptance(self):
+        salt, digest = new_hash('fixture-password')
+        actor = 'operator@example.test'
+        accounts = self.profile / 'accounts.json'
+        accounts.write_text(json.dumps({actor: {'admin': True, 'password_hash': f'{salt.hex()}:{digest}'}}))
+        with Workspace(0, self.profile, self.documents, accounts=load_accounts(accounts)) as server:
+            with server.lock, server.register() as register:
+                ident = register.ingest(message(b'first', b'second'), 'eml:complete', region='12', period='2025')
+                original, first, second = register.detail(ident, classify=False)[1]
+                register.edit(first['id'], 'Дополнительный материал', '', '', '', web=True)
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            connection = build_opener(HTTPCookieProcessor(CookieJar()))
+            base = f'http://127.0.0.1:{server.server_port}'
+            endpoint = f'/api/letters/{ident}'
+
+            def request(path, data=None):
+                body = None if data is None else json.dumps(data).encode()
+                try:
+                    response = connection.open(Request(base + path, body, {'X-Bonit-Request': 'workspace'}), timeout=5)
+                except HTTPError as error:
+                    response = error
+                with response:
+                    return response.code, json.load(response)
+
+            try:
+                self.assertEqual(request('/api/login', {'email': actor, 'password': 'fixture-password'})[0], 200)
+                row = request(endpoint)[1]
+                self.assertEqual(request(endpoint + '/complete', {'revision': row['revision']})[0], 400)
+                with server.lock, server.register() as register:
+                    self.assertFalse(register.detail(ident, classify=False)[0]['region_confirmed'])
+                    self.assertEqual(register.file(first['id'])['review'], 'pending')
+                    register.edit(second['id'], 'Дополнительный материал', '', '', '', web=True)
+                row = request(endpoint)[1]
+                self.assertFalse(row['region_confirmed'])
+                payload = {'revision': row['revision']}
+                record_acceptance = OperatorRegister.record_acceptance
+
+                def fail_on_second(register, file, key):
+                    if file['id'] == second['id']:
+                        raise OSError('Тестовый сбой при записи второго документа')
+                    record_acceptance(register, file, key)
+
+                with patch.object(OperatorRegister, 'record_acceptance', fail_on_second):
+                    self.assertEqual(request(endpoint + '/complete', payload)[0], 400)
+                unchanged = request(endpoint)[1]
+                self.assertEqual(unchanged['revision'], row['revision'])
+                self.assertFalse(unchanged['completed'])
+                self.assertFalse(unchanged['region_confirmed'])
+                self.assertEqual([file['review'] for file in unchanged['files'] if file['document']],
+                                 ['pending', 'pending'])
+
+                self.assertEqual(request(endpoint + '/complete', payload)[0], 200)
+                self.assertEqual(request(endpoint + '/complete', payload)[0], 200)
+                completed = request(endpoint)[1]
+                self.assertTrue(completed['completed'])
+                self.assertTrue(completed['region_confirmed'])
+                self.assertEqual([file['review'] for file in completed['files'] if file['document']],
+                                 ['accepted', 'accepted'])
+                with server.lock, server.register() as register:
+                    self.assertEqual(register.file(original['id'])['review'], 'pending')
+                    self.assertEqual(register.db.execute('PRAGMA foreign_key_check').fetchall(), [])
+                    audit = register.db.execute("SELECT payload FROM audit WHERE event='Письмо обработано' AND object_id=?",
+                                                (ident,)).fetchall()
+                    self.assertEqual([json.loads(item['payload'])['оператор'] for item in audit], [actor])
+            finally:
+                server.shutdown()
+                thread.join()
+
+    def test_managed_users_revoke_sessions_and_protect_last_admin(self):
+        from bonit.web_accounts import SessionStore
+
+        access = SessionStore(self.profile, None)
+        admin = access.create_admin('admin@example.test', 'abcdef')
+        args = {'login': 'operator', 'admin': False, 'all_regions': False,
+                'enabled': True, 'regions': ['12'], 'password': 'abcdef'}
+        with self.assertRaises(ValueError):
+            access.save_user({**args, 'password': 'abcde'}, {'12'})
+        access.save_user(args, {'12'})
+        operator = access.sign_in('operator', 'abcdef')
+        self.assertTrue(operator.sees('12'))
+        self.assertFalse(operator.sees('13'))
+        token, _ = access.issue(operator, False)
+        access.save_user({**args, 'password': '', 'all_regions': True}, {'12'})
+        self.assertIsNone(access.operator(token))
+        self.assertTrue(access.sign_in('operator', 'abcdef').sees('13'))
+        access.change_password('operator', 'abcdef', 'uvwxyz')
+        self.assertIsNone(access.sign_in('operator', 'abcdef'))
+        access.save_user({**args, 'password': '', 'enabled': False}, {'12'})
+        self.assertIsNone(access.sign_in('operator', 'uvwxyz'))
+        with self.assertRaisesRegex(ValueError, 'последнего администратора'):
+            access.save_user({**args, 'login': admin.name, 'enabled': False}, {'12'})
+        access.save_user({**args, 'password': ''}, {'12'})
+        self.assertIsNotNone(SessionStore(self.profile, None).sign_in('operator', 'uvwxyz'))
+
+    def test_history_queue_can_resume_and_new_mail_has_its_own_cursor(self):
+        from datetime import date
+        from bonit import web_mail
+
+        period = (date(2025, 1, 1), date(2026, 1, 1))
+        lock = threading.RLock()
+        stop = threading.Event()
+        client = SimpleNamespace(response=lambda _: ('UIDNEXT', [b'125']))
+        seen = []
+
+        def command(verb, *args):
+            if verb == 'SEARCH':
+                values = range(1, 125) if 'SINCE' in args else [125]
+                return 'OK', [' '.join(map(str, values)).encode()]
+            number = int(args[0])
+            return 'OK', [f'1 (UID {number} RFC822.SIZE 25)'.encode()]
+
+        def body(_, uid, size, cancel):
+            seen.append(int(uid))
+            return message(uid.encode())
+
+        client.uid = command
+        with closing(Register(self.profile, self.documents)) as register:
+            register.db.executescript(SCHEMA)
+            web_mail.start_history(register.db, period, 100)
+        args = (client, b'INBOX', 'test', {'period': '2025'}, self.profile, self.documents, lock, stop, [])
+        with patch('bonit.web_mail.imap.select_epoch', return_value='77'), patch(
+                'bonit.web_mail.imap.read_message', side_effect=body):
+            self.assertEqual(web_mail.sync_folder(*args, history=period, job='search'), 0)
+            self.assertEqual(web_mail.sync_folder(*args, history=period, job='run', limit=8), 8)
+            self.assertEqual(web_mail.sync_folder(*args, limit=8), 1)
+            stop.set()
+            self.assertEqual(web_mail.sync_folder(*args, history=period, job='run', limit=8), 0)
+            stop.clear()
+            for _ in range(15):
+                web_mail.sync_folder(*args, history=period, job='run', limit=8)
+        with closing(Register(self.profile, self.documents)) as register:
+            state = web_mail.history_status(register.db)
+            self.assertEqual((state['imported'], state['remaining']), (124, 0))
+            self.assertEqual(len(register.inbox()), 125)
+            self.assertEqual(register.db.execute('PRAGMA foreign_key_check').fetchall(), [])
+        self.assertEqual(seen[:9], list(range(1, 9)) + [125])
+        self.assertEqual(len(set(seen)), 125)
+
+    def test_storage_probe_leaves_documents_untouched(self):
+        from bonit.web_storage import check_storage
+
+        folder = self.root / 'files'
+        folder.mkdir()
+        original = folder / 'keep.txt'
+        original.write_text('fixture')
+        self.assertEqual(check_storage(str(folder), 'expected')['marker'], 'missing')
+        self.assertEqual(list(folder.iterdir()), [original])
+        self.assertEqual(original.read_text(), 'fixture')
+        with self.assertRaisesRegex(ValueError, 'недоступна'):
+            check_storage(str(folder / 'missing'), 'expected')
+        with patch('tempfile.TemporaryDirectory', side_effect=PermissionError()):
+            with self.assertRaisesRegex(ValueError, 'создать'):
+                check_storage(str(folder), 'expected')
+
+    def test_first_admin_password_requires_six_characters(self):
+        with Workspace(0, self.profile, self.documents) as server:
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            base = f'http://127.0.0.1:{server.server_port}'
+            connection = build_opener(HTTPCookieProcessor(CookieJar()))
+            name = 'admin@example.test'
+
+            def log_in(password, *, setup):
+                data = json.dumps({'email': name, 'password': password, 'setup': setup}).encode()
+                request = Request(base + '/api/login', data, {'X-Bonit-Request': 'workspace'})
+                try:
+                    response = connection.open(request, timeout=5)
+                except HTTPError as error:
+                    response = error
+                with response:
+                    return response.code, json.load(response)
+
+            try:
+                for password in ('abcde', '😀😀😀😀😀'):
+                    with self.subTest(password=password):
+                        status, payload = log_in(password, setup=True)
+                        self.assertEqual(status, 400)
+                        self.assertIn('от 6 до 256 символов', payload['error'])
+                        self.assertTrue(server.access.needs_setup())
+                self.assertEqual(log_in('abcdef', setup=True), (200, {'user': name, 'admin': True}))
+                self.assertEqual(log_in('abcdef', setup=False), (200, {'user': name, 'admin': True}))
+            finally:
+                server.shutdown()
+                thread.join()
 
     def test_concurrent_operator_requests_cannot_overwrite_a_newer_revision(self):
         salt, digest = new_hash('Fixture-only password 2026')

@@ -26,7 +26,10 @@ jobs:
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          python -m pip install PyInstaller==6.22.3 pypdf==7.2.0
+          python -m pip install PyInstaller==6.22.3 pypdf==7.2.0 xlrd==2.0.2
+          $version = python -c "from bonit import __version__; print(__version__)"
+          $versionFile = Join-Path $env:RUNNER_TEMP 'bonit-version.txt'
+          python packaging/windows/version_info.py $version $versionFile
           $root = Join-Path $env:RUNNER_TEMP 'bonit-vcpkg'
           & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install 'libarchive[core,bzip2,lz4,lzma,zstd]:x64-windows-release' `
             --host-triplet x64-windows "--overlay-triplets=$PWD\packaging\windows" "--x-install-root=$root"
@@ -41,9 +44,10 @@ jobs:
           }
           $pythonLicense = python -c "import sys; from pathlib import Path; print(Path(sys.base_prefix) / 'LICENSE.txt')"
           Copy-Item $pythonLicense "$licenses\Python.txt"
+          python -c "from importlib.metadata import distribution; import shutil,sys; d=distribution('xlrd'); shutil.copyfile(d.locate_file(next(p for p in d.files if p.name=='LICENSE')),sys.argv[1])" (Join-Path $licenses 'xlrd.txt')
 
           python -m PyInstaller --noconfirm --clean --onedir --windowed --name Bonit --icon bonit/web_static/bonit.ico `
-            --paths . --copy-metadata pypdf `
+            --version-file $versionFile --paths . --copy-metadata pypdf `
             --add-data 'bonit/schema.sql:bonit' --add-data 'bonit/register_views.sql:bonit' --add-data 'bonit/web_static:bonit/web_static' `
             --add-data "${native}\bin:bonit/native" --add-data "${licenses}:licenses" `
             packaging/windows/start.py
@@ -51,11 +55,11 @@ jobs:
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          $version = '0.2.3'
+          $version = python -c "from bonit import __version__; print(__version__)"
           $preview = @('/DPreviewBuild')
           if ($env:GITHUB_REF_TYPE -eq 'tag') {
             if ($env:GITHUB_REF_NAME -notmatch '^v(\d+\.\d+\.\d+)$') { throw 'Expected a vX.Y.Z tag' }
-            $version = $Matches[1]
+            if ($version -ne $Matches[1]) { throw 'Release tag does not match the application version' }
             $preview = @()
           }
           $compiler = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",

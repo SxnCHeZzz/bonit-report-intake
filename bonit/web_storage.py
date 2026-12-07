@@ -11,7 +11,7 @@ from threading import Lock
 _dialog_lock = Lock()
 
 
-def choose_windows_folder(value):
+def choose_windows_folder(value, *, certificate=False):
     import tkinter as tk
     from tkinter import filedialog
 
@@ -24,6 +24,10 @@ def choose_windows_folder(value):
             root.attributes('-topmost', True)
             path = Path(value).expanduser() if value else None
             options = {'initialdir': str(path)} if path and path.is_absolute() and path.is_dir() else {}
+            if certificate:
+                return filedialog.askopenfilename(parent=root, title='Выберите PEM-файл',
+                                                  filetypes=[('PEM', '*.pem *.crt *.cer *.key'), ('Все файлы', '*.*')],
+                                                  **options)
             return filedialog.askdirectory(parent=root, title='Выберите папку хранилища',
                                            mustexist=True, **options)
         finally:
@@ -67,3 +71,38 @@ def folder_options(value, storage):
     result.update(folders=[{'name': name, 'path': child} for name, child in folders[:300]],
                   available=True, limited=len(folders) > 300)
     return result
+
+
+def check_storage(value, identity):
+    """Probe only a disposable subdirectory of the selected folder."""
+    import shutil
+    import tempfile
+    from .model import MARKER
+
+    if not isinstance(value, str) or not Path(value).expanduser().is_absolute():
+        raise ValueError('Укажите абсолютный путь к папке на сервере')
+    directory = Path(value).expanduser()
+    if not directory.is_dir():
+        raise ValueError('Папка не существует или недоступна с сервера')
+    marker = directory / MARKER
+    if marker.is_symlink():
+        raise ValueError('Служебная метка папки является ссылкой')
+    try:
+        matching = 'same' if marker.read_text(encoding='ascii') == identity else 'different'
+    except FileNotFoundError:
+        matching = 'missing'
+    try:
+        with tempfile.TemporaryDirectory(prefix='.bonit-probe-', dir=directory) as work:
+            source = Path(work) / 'probe'
+            target = Path(work) / 'renamed'
+            source.write_bytes(b'Bonit storage test')
+            source.rename(target)
+            if target.read_bytes() != b'Bonit storage test':
+                raise OSError('Тестовый файл изменился')
+    except OSError:
+        raise ValueError('Серверу не удалось создать, переименовать и прочитать тестовый файл') from None
+    try:
+        free = shutil.disk_usage(directory).free
+    except OSError:
+        free = None
+    return {'path': str(directory), 'free': free, 'marker': matching}

@@ -10,9 +10,9 @@ from xml.etree import ElementTree as ET
 from zipfile import BadZipFile, ZipFile
 
 from .regions import normalized
-from .rules import classify
+from .rules import CONFLICTING_PATH, classify
 
-EXTENSIONS = frozenset({'.xlsx', '.xlsm', '.csv', '.pdf'})
+EXTENSIONS = frozenset({'.xlsx', '.xlsm', '.xls', '.csv', '.pdf'})
 CAP = 24 * 1024**2
 SCAN_BYTES = 96 * 1024**2
 MARKER = re.compile(r'(?<![а-яa-z0-9])(крс|лаб)[\s.№_—–-]*(\d{1,2})(?:[.,](\d))?(?!\d)', re.I)
@@ -224,7 +224,36 @@ def workbook_types(path, documents=None):
     return confirmed, disputed
 
 
-def csv_types(path):
+def xls_types(path, documents):
+    if path.stat().st_size > CAP:
+        raise ValueError('Превышен лимит анализа XLS')
+    try:
+        import xlrd
+    except ImportError:
+        return set(), False
+    try:
+        workbook = xlrd.open_workbook(str(path), on_demand=True)
+        try:
+            confirmed, disputed = set(), False
+            for index in range(min(16, workbook.nsheets)):
+                sheet = workbook.sheet_by_index(index)
+                rows = [[clean(value) for value in sheet.row_values(row, end_colx=64)]
+                        for row in range(min(24, sheet.nrows))]
+                codes = sheet_type(rows)
+                if codes:
+                    disputed |= bool(tokens(sheet.name) - codes)
+                    confirmed.update(codes)
+                elif kind := document_header(rows):
+                    documents.add(kind)
+                workbook.unload_sheet(index)
+            return confirmed, disputed
+        finally:
+            workbook.release_resources()
+    except xlrd.biffh.XLRDError as error:
+        raise ValueError('Не удалось прочитать заголовки XLS') from error
+
+
+def csv_types(path, documents=None):
     if path.stat().st_size > CAP:
         raise ValueError('Превышен лимит анализа CSV')
     with path.open('rb') as source:
@@ -243,10 +272,12 @@ def csv_types(path):
             continue
         if codes := sheet_type(rows):
             return codes
+        if documents is not None and (kind := document_header(rows)):
+            documents.add(kind)
     return set()
 
 
-def pdf_types(path):
+def pdf_types(path, documents=None):
     if path.stat().st_size > CAP:
         return set()
     try:
@@ -259,7 +290,10 @@ def pdf_types(path):
         if reader.is_encrypted:
             return set()
         text = clean(' '.join(reader.pages[i].extract_text() or '' for i in range(min(3, len(reader.pages)))))
-        return type_signatures(text)
+        codes = type_signatures(text)
+        if not codes and documents is not None and (kind := document_header([[text]])):
+            documents.add(kind)
+        return codes
     except PyPdfError:
         return set()
 
@@ -267,10 +301,16 @@ def pdf_types(path):
 def classify_content(path, name, relative_name, extension):
     if extension not in EXTENSIONS:
         return None
-    if extension == '.pdf' and classify(name, relative_name)[0] in {'Сопроводительное письмо', 'Пояснение'}:
+    current, _, _, _, evidence = classify(name, relative_name)
+    if evidence == CONFLICTING_PATH:
+        return FileType(evidence=evidence)
+    if extension == '.pdf' and current in {'Сопроводительное письмо', 'Пояснение'}:
         return None
     path = Path(path)
     named = tokens(name)
+    for folder in relative_name.split('/')[:-1]:
+        if MARKER.fullmatch(folder.strip()):
+            named.update(tokens(folder))
     hints = named.intersection(SIGNATURES)
     package_hint = 'приложени' in clean(name)
     disputed = False
@@ -278,15 +318,23 @@ def classify_content(path, name, relative_name, extension):
     try:
         if extension in {'.xlsx', '.xlsm'}:
             codes, disputed = workbook_types(path, documents)
+        elif extension == '.xls':
+            codes, disputed = xls_types(path, documents)
         elif extension == '.csv':
-            codes = csv_types(path)
+            codes = csv_types(path, documents)
         else:
-            codes = pdf_types(path)
+            codes = pdf_types(path, documents)
     except (OSError, ValueError, KeyError, IndexError, ET.ParseError, BadZipFile, RuntimeError):
         return FileType(evidence='Не удалось завершить анализ содержимого файла') if hints or package_hint else None
     if not codes:
+        if len(documents) > 1 or (documents and current and current not in documents) or (documents and hints):
+            return FileType(evidence='Заголовки, имя или исходная папка указывают на разные типы')
         if len(documents) == 1 and not hints and not package_hint:
             return FileType(next(iter(documents)), evidence='Заголовок и колонки подтверждают тип документа')
+        if not current and len(hints) == 1 and not package_hint:
+            code = next(iter(hints))
+            if code not in {'КРС-8', 'КРС-9'}:
+                return FileType('Приложение', code, evidence=f'Однозначный код формы {code} в имени или каталоге')
         return None
     if disputed or named - codes:
         labels = ', '.join(sorted(codes))

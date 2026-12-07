@@ -6,6 +6,8 @@
 AppId={{FCEDBB12-762C-4D9A-87ED-251ADD60DDA0}
 AppName=Приём отчётности
 AppVersion={#BuildVersion}
+VersionInfoVersion={#BuildVersion}
+VersionInfoProductVersion={#BuildVersion}
 #ifdef PreviewBuild
 AppVerName=Приём отчётности {#BuildVersion} (предварительная сборка)
 #endif

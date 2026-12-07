@@ -8,10 +8,12 @@ import webbrowser
 from pathlib import Path
 from urllib.request import HTTPSHandler, build_opener
 
+from . import web_config
 from .imap import diagnostics, tls_context
 from .settings import default_data, process_lock
 from .web import SCHEMA, Workspace, workspace_options
 from .web_registry import RegistryUnavailable, migrate_registry
+from .web_accounts import has_managed_users
 
 
 def alert(message, *, retry=False):
@@ -35,26 +37,56 @@ def running(url):
         return False
 
 
-def launch(data):
-    config_path = data / 'server.json'
-    config = json.loads(config_path.read_text(encoding='utf-8')) if config_path.is_file() else {}
+def open_workspace(data, config):
     port = int(config.get('port', 8765))
     if not 1 <= port <= 65535:
         raise ValueError('Проверьте порт в настройках запуска.')
     bind = config.get('bind', '127.0.0.1')
     hosts = config.get('hosts', [])
-    options = workspace_options(bind, hosts, config.get('accounts'), config.get('tls_cert'), config.get('tls_key'))
-    scheme = 'https' if options['tls'] else 'http'
-    url = f'{scheme}://{(hosts or [bind])[0]}:{port}'
+    accounts = None if has_managed_users(data) else config.get('accounts')
+    options = workspace_options(bind, hosts, accounts, config.get('tls_cert'), config.get('tls_key'), managed=True)
+    storage = Path(config['storage']) if config.get('storage') else None
+    return Workspace(port, data, storage, defer_setup=True, **options)
+
+
+def launch(data):
+    config_path = data / web_config.ACTIVE
+    pending = data / web_config.PENDING
+    config = web_config.read(config_path)
+    url = web_config.address(config)
     if running(url):
         webbrowser.open(url)
         return
-    storage = Path(config['storage']) if config.get('storage') else None
     try:
-        with process_lock(data), diagnostics(data), Workspace(port, data, storage, **options) as server:
-            if not webbrowser.open(url):
-                alert(f'Сервер запущен. Откройте в браузере {url}')
-            server.serve_forever()
+        with process_lock(data), diagnostics(data):
+            while True:
+                candidate = None
+                if pending.is_file():
+                    try:
+                        candidate = web_config.read(pending)
+                        server = open_workspace(data, candidate)
+                        try:
+                            pending.replace(config_path)
+                        except OSError:
+                            server.server_close()
+                            raise
+                        config = candidate
+                        (data / web_config.ERROR).unlink(missing_ok=True)
+                    except (OSError, ValueError, RuntimeError, sqlite3.Error):
+                        web_config.write(data / web_config.ERROR, {
+                            'message': 'Не удалось применить новые параметры. Восстановлены прежние настройки запуска.'})
+                        pending.unlink(missing_ok=True)
+                        candidate = None
+                if candidate is None:
+                    server = open_workspace(data, config)
+                with server:
+                    server.can_restart = True
+                    url = web_config.address(config)
+                    if not webbrowser.open(url):
+                        alert(f'Сервер запущен. Откройте в браузере {url}')
+                    server.serve_forever()
+                if not server.restart_requested:
+                    return
     except (OSError, RuntimeError):
         if not running(url):
             raise

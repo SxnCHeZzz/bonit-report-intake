@@ -203,7 +203,7 @@ def tls_context():
         paths = ssl.get_default_verify_paths()
         system_bundle = Path('/etc/ssl/cert.pem')
         if not (paths.cafile or paths.capath) and system_bundle.is_file():
-            context.load_verify_locations(cafile=str(system_bundle))
+            context.load_verify_locations(cafile=system_bundle.as_posix())
     return context
 
 

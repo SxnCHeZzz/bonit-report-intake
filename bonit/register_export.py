@@ -23,7 +23,8 @@ EXPORTS = {
         ('original_name', 'Оригинальное имя'), ('storage_path', 'Путь от папки документов'),
         ('kind', 'Тип документа'), ('form_code', 'Номер формы'), ('direction', 'Направление'),
         ('file_format', 'Формат'), ('source', 'Источник файла'), ('acceptance_status', 'Статус приёма'),
-        ('storage_status', 'Статус хранения'), ('issue', 'Причина ошибки'))),
+        ('storage_status', 'Статус хранения'), ('issue', 'Причина ошибки'),
+        ('relative_name', 'Исходный относительный путь'), ('link_id', 'ID облачной ссылки'))),
 }
 STATUS_LABELS = {
     'error': 'Ошибка обработки', 'storage_pending': 'Ожидает записи или раскладки',

@@ -35,6 +35,10 @@ __pycache__/
 web-location.json
 web-location.before-local.json
 server.json
+server.pending.json
+server.apply-error.json
+imap.log*
+резервные-копии-переноса/
 
 # Локальные данные, инструменты и материалы разработки
 /tests/*

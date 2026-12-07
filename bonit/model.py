@@ -16,8 +16,10 @@ from pathlib import Path
 from .appendices import EXTENSIONS as CONTENT_EXTENSIONS, classify_content
 from .archives import ARCHIVES, CHUNK, MAX_DEPTH, MAX_FILE, ArchiveError, Budget, archive_entries, checked_path
 from .filenames import display_name
-from .layout import LayoutConflict, direction_folder, path_key, regional_candidates, year_folder
-from .message import parse_email
+from .layout import (WINDOWS_FORBIDDEN, LayoutConflict, direction_folder, extended_windows_path,
+                     path_key, regional_candidates, valid_windows_component, windows_reserved,
+                     windows_units, year_folder)
+from .message import eml_received, parse_email
 from .publication import publish_exclusive
 from .register_upgrade import VERSION, form_code, upgrade
 from .regions import region_label
@@ -26,6 +28,8 @@ from .rules import KINDS, REQUIRED, classify, normalized, reporting_period, sugg
 
 MAX_EMAIL = 80 * 1024**2
 STAGE_LIMIT = 40 * 1024**3
+UPLOAD_DEPTH = 20
+UPLOAD_PATH_LIMIT = 2048
 MARKER = '.bonit-storage'
 VOLUMES = re.compile(r'(?i)\.(?:7z|zip|rar)\.\d{3}$|\.part\d+\.rar$|\.r\d{2}$')
 DANGEROUS = {
@@ -46,9 +50,20 @@ def digest(path):
 def safe_name(name):
     leaf = re.split(r'[/\\]', visible_name(name))[-1].rstrip(' .')
     stem, suffix = os.path.splitext(leaf)
-    stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', stem).strip(' .')[:65] or 'файл'
+    stem = WINDOWS_FORBIDDEN.sub('_', stem).strip(' .')
+    stem = stem.encode('utf-16-le')[:130].decode('utf-16-le', errors='ignore').rstrip(' .') or 'файл'
     suffix = suffix if re.fullmatch(r'\.[A-Za-z0-9]{1,9}', suffix) else ''
-    return f'{stem}{suffix.lower()}'
+    result = stem + suffix.lower()
+    return f'_{result}' if windows_reserved(result) else result
+
+
+def upload_relative_path(value, original):
+    parts = value.split('/')
+    if (len(parts) > UPLOAD_DEPTH or windows_units(value) > UPLOAD_PATH_LIMIT
+            or parts[-1] != original or visible_name(value) != value
+            or any(not valid_windows_component(part) for part in parts)):
+        raise ValueError('Недопустимый относительный путь загружаемого файла')
+    return value
 
 
 def visible_name(name):
@@ -63,7 +78,7 @@ def attachment_label(name):
 
 def available_name(name, taken):
     stem, suffix = os.path.splitext(name)
-    if re.fullmatch(r'(?i)CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³]', stem.split('.')[0]):
+    if windows_reserved(name):
         stem = '_' + stem
     result = stem + suffix
     number = 2
@@ -148,7 +163,7 @@ class Register:
             self.db.execute("INSERT OR IGNORE INTO metadata VALUES ('uuid', ?)", (uuid.uuid4().hex,))
         self.identity = self.db.execute("SELECT value FROM metadata WHERE key='uuid'").fetchone()[0]
         self.storage_error = ''
-        self.stage_size = sum(f.stat().st_size for f in self.stage.iterdir() if f.is_file() and not f.is_symlink())
+        self.refresh_stage_size()
         try:
             self.prepare_storage()
         except (ValueError, OSError) as exc:
@@ -156,6 +171,14 @@ class Register:
 
     def close(self):
         self.db.close()
+
+    def refresh_stage_size(self):
+        self.stage_size = 0
+        with os.scandir(self.stage) as entries:
+            for entry in entries:
+                with suppress(FileNotFoundError):
+                    if entry.is_file(follow_symlinks=False):
+                        self.stage_size += entry.stat(follow_symlinks=False).st_size
 
     def prepare_storage(self):
         marker = self.storage / MARKER
@@ -189,13 +212,19 @@ class Register:
     def file_path(self, row):
         return self.checked_storage_path(row['storage_path'])
 
-    def checked_storage_path(self, relative_path):
-        root = self.storage.resolve()
-        dest = self.storage / relative_path
+    def checked_storage_path(self, relative_path, *, legacy=False):
+        parts = relative_path.split('/')
+        if not relative_path or any(not part or part in {'.', '..'} or '\\' in part or ':' in part for part in parts):
+            raise ValueError('Путь указывает за пределы хранилища')
+        if not legacy and not all(valid_windows_component(part) for part in parts):
+            raise ValueError('Некорректное имя в пути Windows')
+        storage = Path(extended_windows_path(str(self.storage))) if os.name == 'nt' else self.storage
+        root = storage.resolve()
+        dest = storage.joinpath(*parts)
         if not dest.resolve().is_relative_to(root):
             raise ValueError('Путь указывает за пределы хранилища')
-        current = self.storage
-        for part in Path(relative_path).parts:
+        current = storage
+        for part in parts:
             current = current / part
             if current.is_symlink() or getattr(current, 'is_junction', lambda: False)():
                 raise ValueError('Путь хранения содержит ссылку или перенаправление')
@@ -205,15 +234,16 @@ class Register:
         date = letter['registered'][:10]
         with self.db:
             found = self.db.execute('SELECT name FROM letter_folders WHERE email_id=?', (letter['id'],)).fetchone()
-            if found:
-                name = found['name']
-            else:
-                subject = attachment_label(letter['subject']) or 'Без темы'
-                base = f"{date} — {safe_name(subject).rstrip('.')}"
-                name = available_name(base, lambda value: self.db.execute(
-                    'SELECT 1 FROM letter_folders WHERE name_key=?', (value.casefold(),)).fetchone())
-                self.db.execute('INSERT INTO letter_folders VALUES (?,?,?)',
-                                (letter['id'], name, name.casefold()))
+            if found and valid_windows_component(found['name']):
+                return found['name']
+            subject = attachment_label(letter['subject']) or 'Без темы'
+            base = f"{date} — {safe_name(subject)}"
+            name = available_name(base, lambda value: self.db.execute(
+                'SELECT 1 FROM letter_folders WHERE name_key=? AND email_id<>?',
+                (path_key(value), letter['id'])).fetchone())
+            self.db.execute("""INSERT INTO letter_folders VALUES (?,?,?) ON CONFLICT(email_id)
+                               DO UPDATE SET name=excluded.name,name_key=excluded.name_key""",
+                            (letter['id'], name, path_key(name)))
         return name
 
     def region_folder(self, region):
@@ -324,6 +354,8 @@ class Register:
         if expected_hash is not None and sha != expected_hash:
             raise OSError('Исходный файл изменился во время приёма. Повторите добавление')
         kind, direction, farm, qualifier, evidence = classify(name, relative_name)
+        if source == 'extracted' and name.casefold() == 'bonmilk.ini':
+            kind, evidence = 'Служебный файл', 'Служебные настройки Бонмилк'
         breed = qualifier if kind in {'КРС-8', 'КРС-9'} else ''
         farm_status = ''
         if kind in {'КРС-8', 'КРС-9'}:
@@ -393,6 +425,15 @@ class Register:
         row = self.file(ident)
         if row['state'] == 'hold' or row['state'] == 'conflict' and not allow_conflict:
             return
+        if self.regional_storage and not all(valid_windows_component(part) for part in row['storage_path'].split('/')):
+            with self.db:
+                self.db.execute('INSERT OR IGNORE INTO layout_queue(email_id) VALUES (?)', (row['email_id'],))
+            self.apply_queued_layout(row['email_id'])
+            row = self.file(ident)
+            if not all(valid_windows_component(part) for part in row['storage_path'].split('/')):
+                error = self.db.execute('SELECT issue FROM layout_queue WHERE email_id=?', (row['email_id'],)).fetchone()
+                self.set_state(ident, 'pending', error['issue'] if error else 'Не удалось исправить путь Windows')
+                return
         try:
             self.verify_storage()
             final = self.file_path(row)
@@ -426,20 +467,22 @@ class Register:
             with suppress(OSError):
                 scratch.unlink(missing_ok=True)
 
-    def cleanup_retired_storage(self):
-        rows = self.db.execute("""SELECT r.path, f.* FROM retired_storage_paths r
-            JOIN files f ON f.id=r.file_id""").fetchall()
+    def cleanup_retired_storage(self, email_id=None):
+        sql = 'SELECT r.path, f.* FROM retired_storage_paths r JOIN files f ON f.id=r.file_id'
+        rows = (self.db.execute(sql) if email_id is None else
+                self.db.execute(sql + ' WHERE f.email_id=?', (email_id,))).fetchall()
         if not rows:
             return
         self.verify_storage()
         for row in rows:
             try:
-                old = self.checked_storage_path(row['path'])
+                old = self.checked_storage_path(row['path'], legacy=True)
                 if row['path'] != row['storage_path'] and old.exists() and digest(old) == row['sha256']:
                     current = self.file_path(row)
                     if not current.is_file() or digest(current) != row['sha256']:
                         continue
-                    old.unlink()
+                    if not old.samefile(current):
+                        old.unlink()
                 with self.db:
                     self.db.execute('DELETE FROM retired_storage_paths WHERE path=?', (row['path'],))
             except (OSError, ValueError):
@@ -452,7 +495,8 @@ class Register:
         for row in files:
             directory = self.letter_directory(letter, folder, row['direction'])
             prefix = f"{directory}/{SOURCE_FOLDERS[row['source']]}/"
-            if row['storage_path'].startswith(prefix):
+            if (row['storage_path'].startswith(prefix)
+                    and all(valid_windows_component(part) for part in row['storage_path'].split('/'))):
                 continue
             if prefix not in occupied:
                 occupied[prefix] = self.occupied_paths(directory, row['source'])
@@ -474,17 +518,33 @@ class Register:
                                 ((path, row['id']) for row, path in changes))
         try:
             for row, path in changes:
-                source, destination = self.file_path(row), self.checked_storage_path(path)
+                destination = self.checked_storage_path(path)
                 if destination.exists():
                     if not destination.is_file() or digest(destination) != row['sha256']:
                         raise ValueError(f"В папке региона уже есть другой файл «{row['name']}».")
+                    continue
+                old_path = row['storage_path']
+                legacy = not all(valid_windows_component(part) for part in old_path.split('/'))
+                source = self.checked_storage_path(old_path, legacy=True)
+                stage = self.stage / row['stage_path']
+                if legacy:
+                    aliases = [self.checked_storage_path('/'.join(part.rstrip(' .') for part in old_path.split('/')),
+                                                         legacy=True)]
+                    if row['state'] != 'hold':
+                        candidates = [stage, source, *aliases]
+                        verified = next((candidate for candidate in candidates if candidate.is_file()
+                                         and not candidate.is_symlink() and digest(candidate) == row['sha256']), None)
+                        if verified is None:
+                            raise ValueError(f"Не удалось исправить путь «{row['name']}»: нет копии с исходной контрольной суммой")
+                        self.copy_to_storage(verified, destination, row)
                 elif source.is_file():
                     self.copy_to_storage(source, destination, row)
                 elif row['state'] == 'stored':
                     raise ValueError(f"Не найден сохранённый файл «{row['name']}».")
+
         except (OSError, ValueError):
             with suppress(OSError, ValueError):
-                self.cleanup_retired_storage()
+                self.cleanup_retired_storage(letter['id'])
             raise
         return changes
 
@@ -523,9 +583,10 @@ class Register:
             self.store_regional_paths(moves)
             self.db.execute('DELETE FROM layout_queue WHERE email_id=?', (ident,))
         with suppress(OSError, ValueError):
-            self.cleanup_retired_storage()
+            self.cleanup_retired_storage(ident)
 
-    def ingest(self, raw, origin, region='', received='', period=''):
+    def ingest(self, raw, origin, region='', received='', period='', *, progress=None):
+        report = progress or (lambda _: None)
         if len(raw) > MAX_EMAIL:
             raise ValueError('Письмо превышает установленный лимит')
         raw_hash = hashlib.sha256(raw).hexdigest()
@@ -568,11 +629,16 @@ class Register:
         with self.db:
             self.db.executemany('INSERT OR IGNORE INTO links(email_id,url,domain,name,size) VALUES(?,?,?,?,?)',
                 [(ident, l['url'], l['domain'], l['name'], l['size']) for l in parsed['links']])
+        report('Сохранение исходного письма')
         self.upsert_file(ident, 'eml', 'original', 'original.eml', 'original.eml', io.BytesIO(raw))
         budget = Budget()
         for section, name, content in parsed['files']:
+            report('Сохранение и классификация вложений')
             item = self.upsert_file(ident, f'mime:{section}', 'attachments', name, name, io.BytesIO(content))
+            if self.file(item)['archive_state'] == 'pending':
+                report('Распаковка и классификация архива')
             self.expand(item, budget)
+        report('Раскладка файлов и запись реестра')
         self.update_region_evidence(ident)
         if self.regional_storage:
             self.apply_queued_layout(ident)
@@ -583,9 +649,9 @@ class Register:
     def import_eml(self, path, period=''):
         with Path(path).open('rb') as stream:
             raw = stream.read(MAX_EMAIL + 1)
-        return self.ingest(raw, 'eml:' + hashlib.sha256(raw).hexdigest(), period=period)
+        return self.ingest(raw, 'eml:' + hashlib.sha256(raw).hexdigest(), received=eml_received(raw), period=period)
 
-    def add_manual(self, email_id, path, link=None, *, name=None):
+    def add_manual(self, email_id, path, link=None, *, name=None, relative_name=None):
         path = Path(path)
         if link is not None and not self.db.execute(
             'SELECT 1 FROM links WHERE id=? AND email_id=?', (link, email_id)
@@ -599,8 +665,9 @@ class Register:
             hasher = hashlib.file_digest(stream, 'sha256').hexdigest()
             stream.seek(0)
             name = path.name if name is None else name
-            origin = f'manual:{link or 0}:{hasher}:{name}'
-            ident = self.upsert_file(email_id, origin, 'manual', name, name, stream,
+            relative_name = name if relative_name is None else upload_relative_path(relative_name, name)
+            origin = f'manual:{link or 0}:{hasher}:{relative_name}'
+            ident = self.upsert_file(email_id, origin, 'manual', name, relative_name, stream,
                                      link=link, expected_hash=hasher)
         self.expand(ident, Budget())
         self.update_region_evidence(email_id)
@@ -818,6 +885,10 @@ class Register:
         codes = set(filter(None, mail['region_evidence'].split(', ')))
         if not mail['region_confirmed'] and codes - {mail['region']}:
             return 'Есть расхождение кодов. Подтвердите регион в карточке письма.'
+        return cls.classification_problem(row)
+
+    @classmethod
+    def classification_problem(cls, row):
         if not row['kind']:
             return 'Укажите тип документа, чтобы принять его к учёту.'
         if row['kind'] in CORE and not row['direction']:
@@ -831,8 +902,9 @@ class Register:
             return 'Укажите номер или другой идентификатор приложения.'
         return ''
 
-    def file_key(self, row):
-        mail = self.detail(row['email_id'])[0]
+    def file_key(self, row, mail=None):
+        if mail is None:
+            mail = self.db.execute('SELECT * FROM emails WHERE id=?', (row['email_id'],)).fetchone()
         if problem := self.review_problem(row, mail):
             raise ValueError(problem)
         if self.regional_reports:
@@ -854,7 +926,17 @@ class Register:
             row = self.file(ident)
         if row['state'] != 'stored' or row['source'] == 'original' or row['archive_state'] or row['file_format'] == '.eml':
             raise ValueError('Принять можно только сохранённый отчётный файл')
-        key = self.file_key(row)
+        with self.db:
+            self.record_acceptance(row, self.file_key(row), replace, expected_current=expected_current)
+
+    def verify_saved_file(self, row):
+        path = self.file_path(row)
+        if not path.is_file() or path.stat().st_size != row['size'] or digest(path) != row['sha256']:
+            raise ValueError(f"Файл «{row['name']}» отсутствует или изменился. Проверьте хранилище.")
+
+    def record_acceptance(self, row, key, replace=False, *, expected_current=None):
+        # The caller validates the file and owns the transaction.
+        ident = row['id']
         current = self.db.execute("SELECT * FROM files WHERE report_key=? AND review='accepted'", (key,)).fetchone()
         if self.regional_reports and current is None:
             # Recognize accepted files saved before the regional workflow used content-based keys.
@@ -867,17 +949,16 @@ class Register:
             raise ValueError('Действующая редакция изменилась. Проверьте её перед заменой.')
         if current and current['id'] == ident:
             return
-        with self.db:
-            if current and current['sha256'] == row['sha256']:
-                self.db.execute("UPDATE files SET review='duplicate', report_key=? WHERE id=?", (key, ident))
-                self.audit('Подтверждён повтор', ident, {'исходный файл': current['id']})
-                return
-            if current and not replace:
-                raise ValueError('Есть действующая редакция. Проверьте оба файла и подтвердите замену')
-            if current:
-                self.db.execute("UPDATE files SET review='previous' WHERE id=?", (current['id'],))
-            self.db.execute("UPDATE files SET review='accepted', report_key=? WHERE id=?", (key, ident))
-            self.audit('Принята редакция', ident, {'предыдущая': current['id'] if current else None})
+        if current and current['sha256'] == row['sha256']:
+            self.db.execute("UPDATE files SET review='duplicate', report_key=? WHERE id=?", (key, ident))
+            self.audit('Подтверждён повтор', ident, {'исходный файл': current['id']})
+            return
+        if current and not replace:
+            raise ValueError('Есть действующая редакция. Проверьте оба файла и подтвердите замену')
+        if current:
+            self.db.execute("UPDATE files SET review='previous' WHERE id=?", (current['id'],))
+        self.db.execute("UPDATE files SET review='accepted', report_key=? WHERE id=?", (key, ident))
+        self.audit('Принята редакция', ident, {'предыдущая': current['id'] if current else None})
 
     def batch_accept(self, email_id, identifiers):
         candidates, results = {}, {}

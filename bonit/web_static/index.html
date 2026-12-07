@@ -10,15 +10,27 @@
 </head>
 <body>
   <header class="topbar">
-    <a class="brand" href="/" aria-label="Приём отчётности — входящие"><span class="brand-mark" aria-hidden="true">▤</span><strong>Приём отчётности</strong></a>
+    <a class="brand" href="/" aria-label="Приём отчётности — входящие"><span class="brand-mark" aria-hidden="true">▤</span><strong>Приём отчётности</strong><small id="app-version"></small></a>
     <div class="top-actions" id="account-actions" hidden>
       <button class="connection" id="mail-indicator" type="button" disabled><i aria-hidden="true"></i><span>Локальный реестр</span></button>
-      <button class="button quiet" id="settings" type="button" hidden><span aria-hidden="true">⚙</span> Настройки</button>
+      <button class="button quiet" id="settings" type="button" hidden><span aria-hidden="true">⚙</span> Администрирование</button>
       <span class="account-name" id="account-name"></span>
+      <button class="button quiet" id="account-password" type="button">Сменить пароль</button>
       <button class="button quiet" id="logout" type="button">Выйти</button>
     </div>
   </header>
-  <section class="auth-panel" id="auth-panel" aria-labelledby="auth-title" hidden>
+  <section class="auth-panel" id="setup-panel" hidden>
+    <div class="auth-card">
+      <h1>Начало работы</h1>
+      <button class="button secondary" type="button" data-action="setup-mode" data-id="local">Работать на этом компьютере</button>
+      <button class="button secondary" type="button" data-action="setup-mode" data-id="server">Настроить сервер для операторов</button>
+      <form id="setup-connect">
+        <label class="field">Адрес существующего сервера<input name="address" type="url" required placeholder="https://intake.office.example:8765/"></label>
+        <button class="button quiet" type="submit">Подключиться к существующему серверу</button>
+      </form>
+    </div>
+  </section>
+  <section class="auth-panel" id="auth-panel"  aria-labelledby="auth-title" hidden>
     <form id="auth-form" class="auth-card">
       <div>
         <h1 id="auth-title">Войдите в реестр</h1>
@@ -32,6 +44,12 @@
     </form>
   </section>
   <main id="application" hidden>
+    <details id="history-progress" class="history-progress" hidden>
+      <summary id="history-summary">Загрузка писем за период</summary>
+      <div id="history-counts"></div>
+      <progress id="history-meter" max="100" aria-label="Прогресс загрузки писем за период"></progress>
+      <div class="inline-actions"><span id="history-stage"></span><button class="button quiet" id="history-cancel" type="button" hidden>Остановить загрузку</button></div>
+    </details>
     <section class="heading" aria-labelledby="page-title">
       <div><h1 id="page-title">Входящие</h1><p>Письма, вложения и документы по регионам</p></div>
       <div class="heading-actions">
@@ -60,6 +78,7 @@
   </main>
   <dialog id="dialog"><div id="dialog-content"></div></dialog>
   <input id="picker" type="file" hidden>
+  <input id="folder-picker" type="file" webkitdirectory multiple hidden>
   <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
 </body>
 </html>
