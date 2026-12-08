@@ -910,13 +910,14 @@ class RegistryStabilityTests(unittest.TestCase):
                 with server.lock, server.register() as register:
                     self.assertEqual(register.file(row['id'])['state'], 'missing')
                     register.retry_file(row['id'])
-                self.documents.rename(self.root / 'offline-documents')
+                marker = self.documents / MARKER
+                offline_marker = marker.rename(marker.with_name(f'{MARKER}.offline'))
                 try:
                     code, payload = request(route)
                     self.assertNotEqual(code, 200)
                     self.assertIn('Хранилище недоступно', json.loads(payload)['error'])
                 finally:
-                    (self.root / 'offline-documents').rename(self.documents)
+                    offline_marker.rename(marker)
                 with server.lock, server.register() as register:
                     register.retry_file(row['id'])
             self.assertEqual(request(route + '/source'), (200, original))
