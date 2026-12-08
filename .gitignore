@@ -38,6 +38,7 @@ server.json
 server.pending.json
 server.apply-error.json
 imap.log*
+server.log*
 резервные-копии-переноса/
 
 # Локальные данные, инструменты и материалы разработки

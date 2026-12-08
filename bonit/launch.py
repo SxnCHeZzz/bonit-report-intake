@@ -9,9 +9,9 @@ from pathlib import Path
 from urllib.request import HTTPSHandler, build_opener
 
 from . import web_config
-from .imap import diagnostics, tls_context
+from .imap import tls_context
 from .settings import default_data, process_lock
-from .web import SCHEMA, Workspace, workspace_options
+from .web import SCHEMA, Workspace, diagnostics, workspace_options
 from .web_registry import RegistryUnavailable, migrate_registry
 from .web_accounts import has_managed_users
 

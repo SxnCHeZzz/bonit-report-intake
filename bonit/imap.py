@@ -9,7 +9,6 @@ import ssl
 import sys
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
-from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from secrets import token_hex
 from time import monotonic
@@ -56,17 +55,9 @@ class IMAPFailure(RuntimeError):
         return self.kind in {'dns', 'network', 'timeout', 'imap'}
 
 
-@contextmanager
 def diagnostics(data):
-    path = data / 'imap.log'
-    handler = RotatingFileHandler(path, maxBytes=512 * 1024, backupCount=2, encoding='utf-8', delay=True)
-    handler.setFormatter(logging.Formatter('%(asctime)s %(levelname)s %(message)s'))
-    LOG.addHandler(handler)
-    try:
-        yield
-    finally:
-        LOG.removeHandler(handler)
-        handler.close()
+    from .settings import file_diagnostics
+    return file_diagnostics(LOG, data / 'imap.log')
 
 
 def failure_kind(error, stage):

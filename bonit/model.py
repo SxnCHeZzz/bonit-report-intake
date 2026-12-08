@@ -37,6 +37,10 @@ MARKER = '.bonit-storage'
 STAGED_FILE = re.compile(r'[a-f0-9]{32}-.+')
 INTEGRITY_ISSUE = 'Нарушена целостность: контрольная сумма файла отличается'
 MISSING_FILE = 'Файл отсутствует в хранилище'
+ARCHIVE_IO_ERRNOS = {errno.EACCES, errno.EAGAIN, errno.EBUSY, errno.EIO, errno.ENOENT, errno.ENOSPC,
+                     errno.EROFS, errno.ETIMEDOUT, getattr(errno, 'EDQUOT', errno.ENOSPC)}
+ARCHIVE_WINERRORS = {32, 33, 53, 64, 67, 112}
+LEGACY_ARCHIVE_IO = re.compile(r'^\[(Errno|WinError) (\d+)\]')
 VOLUMES = re.compile(r'(?i)\.(?:7z|zip|rar)\.\d{3}$|\.part\d+\.rar$|\.r\d{2}$')
 DANGEROUS = {
     '.exe', '.com', '.bat', '.cmd', '.scr', '.msi', '.ps1', '.js', '.jse', '.vbs',
@@ -655,9 +659,14 @@ class Register:
         for row in self.db.execute('SELECT * FROM import_queue WHERE retry_at <= ? ORDER BY retry_at LIMIT 20',
                                    (int(time.time()),)).fetchall():
             try:
+                path = self.stage / row['stage_path']
                 try:
-                    raw = self.read_original(self.stage / row['stage_path'], row['sha256'])
-                except (OSError, ValueError):
+                    raw = self.read_original(path, row['sha256'])
+                except (OSError, ValueError) as error:
+                    if (isinstance(error, ValueError) and path.is_file() and not path.is_symlink()
+                            and not self.db.execute('SELECT 1 FROM files WHERE stage_path=?', (path.name,)).fetchone()):
+                        path.unlink()
+                        self.refresh_stage_size()
                     original = self.db.execute("""SELECT f.* FROM files f
                         JOIN email_sources s ON s.email_id=f.email_id
                         WHERE s.origin=? AND f.source='original'""", (row['origin'],)).fetchone()
@@ -870,6 +879,7 @@ class Register:
         return depth
 
     def recover_archives(self, limit):
+        self.requeue_legacy_archive_errors()
         rows = self.db.execute("""SELECT f.* FROM files f
               LEFT JOIN archive_retries r ON r.file_id=f.id
               WHERE f.archive_state='pending' AND (r.retry_at IS NULL OR r.retry_at<=?)
@@ -879,6 +889,25 @@ class Register:
         for row in rows:
             if self.expand(row['id'], Budget(), self.archive_depth(row), replay=True):
                 self.update_region_evidence(row['email_id'])
+
+    def requeue_legacy_archive_errors(self):
+        if self.db.execute("SELECT 1 FROM metadata WHERE key='archive_io_queue_v1'").fetchone():
+            return
+        previous = self.db.execute("""SELECT id,parent_id,archive_issue FROM files WHERE archive_state='issues'""").fetchall()
+        with self.db:
+            for row in previous:
+                failure = LEGACY_ARCHIVE_IO.match(row['archive_issue'])
+                if not failure:
+                    continue
+                codes = ARCHIVE_WINERRORS if failure[1] == 'WinError' else ARCHIVE_IO_ERRNOS
+                if int(failure[2]) not in codes:
+                    continue
+                self.db.execute("""WITH RECURSIVE archive(id,parent_id) AS (
+                    SELECT id,parent_id FROM files WHERE id=?
+                    UNION ALL SELECT f.id,f.parent_id FROM files f JOIN archive a ON f.id=a.parent_id
+                ) UPDATE files SET archive_state='pending',archive_issue=''
+                  WHERE id IN (SELECT id FROM archive) AND archive_state<>''""", (row['id'],))
+            self.db.execute("INSERT OR IGNORE INTO metadata VALUES ('archive_io_queue_v1','1')")
 
     def expand(self, ident, budget, depth=1, *, replay=False):
         parent = self.file(ident)
@@ -922,9 +951,7 @@ class Register:
                         if not self.expand(item, budget, depth + 1, replay=replay):
                             return self.defer_archive(ident)
             except OSError as exc:
-                retryable = {None, errno.EACCES, errno.EAGAIN, errno.EBUSY, errno.EIO, errno.ENOENT,
-                             errno.ENOSPC, errno.EROFS, errno.ETIMEDOUT, getattr(errno, 'EDQUOT', errno.ENOSPC)}
-                if exc.errno in retryable or getattr(exc, 'winerror', None) in {32, 33, 53, 64, 67, 112}:
+                if exc.errno is None or exc.errno in ARCHIVE_IO_ERRNOS or getattr(exc, 'winerror', None) in ARCHIVE_WINERRORS:
                     return self.defer_archive(ident)
                 issues.append(str(exc))
             except (ValueError, zipfile.BadZipFile, RuntimeError) as exc:

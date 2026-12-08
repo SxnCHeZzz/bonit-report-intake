@@ -1,8 +1,10 @@
+import logging
 import os
 import shutil
 import sqlite3
 import sys
 from contextlib import contextmanager, closing
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 
@@ -15,6 +17,18 @@ def default_data():
     if base:
         return Path(base) / 'Bonit'
     return Path.home() / ('Library/Application Support/Bonit' if sys.platform == 'darwin' else '.local/share/Bonit')
+
+
+@contextmanager
+def file_diagnostics(logger, path):
+    handler = RotatingFileHandler(path, maxBytes=512 * 1024, backupCount=2, encoding='utf-8', delay=True)
+    handler.setFormatter(logging.Formatter('%(asctime)s %(levelname)s %(message)s'))
+    logger.addHandler(handler)
+    try:
+        yield
+    finally:
+        logger.removeHandler(handler)
+        handler.close()
 
 
 def saved_storage(data):

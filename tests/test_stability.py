@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import sqlite3
+import ssl
 import tempfile
 import threading
 import time
@@ -27,7 +28,7 @@ from bonit.layout import extended_windows_path
 from bonit.model import MARKER, Register, effective_format, safe_name
 from bonit.register_export import atomic_output, export_csv, publish_snapshot
 from bonit.rules import classify, reporting_period, suggested_region
-from bonit.web import SCHEMA, Handler, OperatorRegister, Workspace
+from bonit.web import SCHEMA, Handler, OperatorRegister, Workspace, diagnostics
 from bonit.web_accounts import load_accounts, new_hash
 from bonit.web_registry import RegistryLocation, migrate_registry
 
@@ -750,6 +751,25 @@ class RegistryStabilityTests(unittest.TestCase):
             self.assertFalse(temporary.exists())
             self.assertTrue(unrelated.exists())
 
+    def test_upgrade_requeues_only_known_temporary_archive_errors(self):
+        archive = self.root / 'valid.zip'
+        with zipfile.ZipFile(archive, 'w') as package:
+            package.writestr('kept.csv', b'restored')
+        damaged = self.root / 'damaged.zip'
+        damaged.write_bytes(b'PK\x03\x04damaged archive')
+        with self.open_register(self.open_location()) as register:
+            mail = register.ingest(message(), 'eml:legacy-archives', region='12')
+            valid = register.add_manual(mail, archive)
+            invalid = register.add_manual(mail, damaged)
+            saved = register.db.execute('SELECT id FROM files WHERE parent_id=?', (valid,)).fetchone()[0]
+            with register.db:
+                register.db.execute("UPDATE files SET archive_state='issues',archive_issue=? WHERE id=?",
+                                    ('[Errno 28] No space left', valid))
+            register.recover_web()
+            self.assertEqual(register.file(valid)['archive_state'], 'done')
+            self.assertEqual(register.file(invalid)['archive_state'], 'issues')
+            self.assertEqual(register.db.execute('SELECT id FROM files WHERE parent_id=?', (valid,)).fetchone()[0], saved)
+
     def test_cleanup_respects_active_uploads_and_shared_budget(self):
         stale = self.profile / 'bonit-upload-ffffff_3'
         stale.mkdir()
@@ -819,9 +839,11 @@ class RegistryStabilityTests(unittest.TestCase):
         handler = object.__new__(Handler)
         handler.path, handler.command = '/api/health', 'GET'
         handler.allowed = lambda: True
-        handler.reply_headers = Mock(side_effect=BrokenPipeError)
-        handler.run_request(lambda path: handler.json({'ok': True}))
-        handler.reply_headers.assert_called_once()
+        for error in (BrokenPipeError, ConnectionResetError, ssl.SSLEOFError):
+            with self.subTest(error=error):
+                handler.reply_headers = Mock(side_effect=error)
+                handler.run_request(lambda path: handler.json({'ok': True}))
+                handler.reply_headers.assert_called_once()
 
     @contextmanager
     def audit_http(self):
@@ -854,7 +876,7 @@ class RegistryStabilityTests(unittest.TestCase):
         mail = EmailMessage()
         mail.set_content('Пример письма за 2025 год')
         mail.add_attachment(original, maintype='application', subtype='pdf', filename='sample.pdf')
-        with self.audit_http() as (server, request):
+        with diagnostics(self.profile), self.audit_http() as (server, request):
             code, response = request('/api/eml', mail.as_bytes(), {'X-File-Name': 'fixture.eml'})
             self.assertEqual(code, 200)
             email_id = json.loads(response)['id']
@@ -898,3 +920,8 @@ class RegistryStabilityTests(unittest.TestCase):
                 with server.lock, server.register() as register:
                     register.retry_file(row['id'])
             self.assertEqual(request(route + '/source'), (200, original))
+            log = (self.profile / 'server.log').read_text(encoding='utf-8')
+            self.assertIn(f"{row['id']}: conflict", log)
+            self.assertIn(f"{row['id']}: missing", log)
+            self.assertIn(f"{row['id']}: unavailable", log)
+            self.assertNotIn('sample.pdf', log)

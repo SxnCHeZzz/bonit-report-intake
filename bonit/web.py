@@ -14,6 +14,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 from contextlib import closing, contextmanager, nullcontext, suppress
 from datetime import datetime, timezone
 from http.cookies import CookieError, SimpleCookie
@@ -30,7 +31,7 @@ from .model import INTEGRITY_ISSUE, MAX_EMAIL, MISSING_FILE, Register, attachmen
 from .register_export import EXPORTS, STATUS_LABELS, export_csv, publish_snapshot
 from .regions import REGIONS, region_label
 from .rules import KINDS
-from .settings import default_data, process_lock
+from .settings import default_data, file_diagnostics, process_lock
 from .web_accounts import SessionStore, load_accounts, make_password_hash
 from .web_credentials import mail_password
 from .web_storage import check_storage, choose_windows_folder, folder_options
@@ -42,7 +43,9 @@ ASSETS = {'/': ('index.html', 'text/html'), '/app.css': ('app.css', 'text/css'),
           '/app.js': ('app.js', 'text/javascript'), '/favicon.ico': ('bonit.ico', 'image/vnd.microsoft.icon')}
 TEMPORARY_LIMIT = 2 * MAX_FILE
 UPLOAD_TEMPORARY = re.compile(r'bonit-upload-[a-z0-9_]{8}')
-CLIENT_ERRORS = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError)
+CLIENT_ERRORS = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError,
+                 ssl.SSLEOFError, ssl.SSLZeroReturnError)
+LOG = logging.getLogger(__name__)
 SCHEMA = '''
 CREATE TABLE IF NOT EXISTS web_letters (
     email_id TEXT PRIMARY KEY REFERENCES emails(id), informational INTEGER NOT NULL DEFAULT 0,
@@ -60,6 +63,17 @@ class StaleRevision(ValueError):
 
 class ClientDisconnected(Exception):
     pass
+
+
+@contextmanager
+def diagnostics(data):
+    with imap.diagnostics(data), file_diagnostics(LOG, data / 'server.log'):
+        yield
+
+
+def log_application_error(message, error):
+    location = traceback.extract_tb(error.__traceback__)[-1]
+    LOG.error('%s (%s, %s:%d)', message, type(error).__name__, location.name, location.lineno)
 
 
 def letter_flags(register, ident):
@@ -253,7 +267,7 @@ class Workspace(ThreadingHTTPServer):
                     try:
                         shutil.rmtree(path)
                     except OSError as error:
-                        logging.warning('Не удалось удалить временную загрузку: %s', type(error).__name__)
+                        log_application_error('Не удалось удалить временную загрузку', error)
 
     def mail_stage(self, stage):
         now = time.monotonic()
@@ -273,7 +287,7 @@ class Workspace(ThreadingHTTPServer):
             try:
                 delay = self.mail_iteration()
             except (OSError, sqlite3.Error, ValueError, RuntimeError) as error:
-                logging.warning('Загрузка почты приостановлена: %s', type(error).__name__)
+                log_application_error('Загрузка почты приостановлена', error)
                 self.mail_status = {'state': 'error', 'message': 'Не удалось обработать почту. Повторим проверку.'}
                 self.mail_stage('Ожидание повторной попытки')
             finally:
@@ -449,8 +463,8 @@ class Handler(BaseHTTPRequestHandler):
             self.json({'error': str(error)}, 400)
         except sqlite3.Error:
             self.json({'error': 'База реестра недоступна. Проверьте подключение диска.'}, 503)
-        except Exception:
-            logging.exception('Ошибка приложения')
+        except Exception as error:
+            log_application_error('Ошибка приложения', error)
             self.json({'error': 'Внутренняя ошибка приложения'}, 500)
 
     def do_GET(self):
@@ -637,7 +651,7 @@ class Handler(BaseHTTPRequestHandler):
             with self.server.lock, self.server.register(self.operator) as register:
                 if register.storage == storage:
                     register.record_download_problem(row, state, message)
-            logging.warning('Проверка файла %s: %s', row['id'], state)
+            LOG.warning('Проверка файла %s: %s', row['id'], state)
             raise ValueError(message)
 
         with self.server.lock, self.server.register(self.operator) as register:
@@ -680,8 +694,8 @@ class Handler(BaseHTTPRequestHandler):
                     self.wfile.write(chunk)
             except CLIENT_ERRORS:
                 return
-            except OSError:
-                logging.exception('Не удалось завершить отправку проверенной копии')
+            except OSError as error:
+                log_application_error('Не удалось завершить отправку проверенной копии', error)
 
     def read_request_body(self, size):
         try:
@@ -1181,7 +1195,7 @@ def main():
     except ValueError as error:
         parser.error(str(error))
     data = args.data.expanduser().resolve()
-    with process_lock(data), imap.diagnostics(data):
+    with process_lock(data), diagnostics(data):
         with Workspace(args.port, data, args.storage, **options) as server:
             print(f'Приём отчётности: {server.scheme}://{(args.host or [args.bind])[0]}:{server.server_port}', flush=True)
             try:
