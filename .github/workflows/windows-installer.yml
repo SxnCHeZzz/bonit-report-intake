@@ -56,6 +56,14 @@ jobs:
             --add-data 'bonit/schema.sql:bonit' --add-data 'bonit/register_views.sql:bonit' --add-data 'bonit/web_static:bonit/web_static' `
             --add-data "${native}:bonit/native" --add-data "${licenses}:licenses" `
             packaging/windows/start.py
+
+          # Binary dependency discovery can resolve OpenSSL from another tool on PATH.
+          $pythonHome = python -c 'import sys; print(sys.base_prefix)'
+          $internal = Join-Path $PWD 'dist\Bonit\_internal'
+          foreach ($binary in @('libcrypto-3.dll', 'libssl-3.dll', 'sqlite3.dll', 'pyexpat.pyd')) {
+            $source = Join-Path $pythonHome "DLLs\$binary"
+            Copy-Item -LiteralPath $source -Destination (Join-Path $internal $binary) -Force
+          }
       - name: Build the setup program
         shell: pwsh
         run: |

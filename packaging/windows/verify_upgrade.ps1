@@ -71,11 +71,11 @@ Content-Type: text/plain
 
 Synthetic message for the installer upgrade check.
 --fixture
-Content-Type: text/plain; name="fixture.txt"
-Content-Disposition: attachment; filename="fixture.txt"
+Content-Type: text/csv; name="fixture.csv"
+Content-Disposition: attachment; filename="fixture.csv"
 Content-Transfer-Encoding: base64
 
-Qm9uaXQgZml4dHVyZS4K
+Y29kZSx2YWx1ZQ0KMSxib25pdA0K
 --fixture--
 '@ | Set-Content $message -Encoding ascii
 
@@ -96,11 +96,11 @@ try {
   $letter = Invoke-RestMethod "$url/api/eml" -Method Post -Headers $headers -ContentType 'message/rfc822' `
     -InFile $message -WebSession $previousSession
   $detail = Invoke-RestMethod "$url/api/letters/$($letter.id)" -WebSession $previousSession
-  $attachment = $detail.files | Where-Object { $_.name -eq 'fixture.txt' -and $_.state -eq 'stored' }
+  $attachment = $detail.files | Where-Object { $_.name -eq 'fixture.csv' -and $_.state -eq 'stored' }
   if (-not $attachment -or $detail.files.Count -ne 2) { throw "The $Tag profile was not seeded with the attachment and original" }
   $fileIds = Get-FileIds $detail
   Invoke-WebRequest "$url/api/files/$($attachment.id)/source" -WebSession $previousSession `
-    -OutFile (Join-Path $Work 'before.txt')
+    -OutFile (Join-Path $Work 'before.csv')
 } finally {
   Stop-Bonit $server
 }
@@ -126,8 +126,8 @@ try {
     throw "The upgrade from $Tag changed fixture identifiers"
   }
   Invoke-WebRequest "$url/api/files/$($attachment.id)/source" -WebSession $upgradedSession `
-    -OutFile (Join-Path $Work 'after.txt')
-  if ((Get-FileHash "$Work\before.txt").Hash -ne (Get-FileHash "$Work\after.txt").Hash) {
+    -OutFile (Join-Path $Work 'after.csv')
+  if ((Get-FileHash "$Work\before.csv").Hash -ne (Get-FileHash "$Work\after.csv").Hash) {
     throw "The upgrade from $Tag changed the fixture attachment"
   }
   Invoke-RestMethod "$url/api/registry-backup" -Method Post -Headers $headers -ContentType 'application/json' `
