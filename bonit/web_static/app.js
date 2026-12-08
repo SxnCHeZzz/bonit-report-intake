@@ -236,7 +236,7 @@ function renderLetter(preserve = false) {
   const needsRegion = !row.region || !row.period || row.region_conflict;
   if (needsRegion) blockers.push(row.region_conflict ? 'Есть разные варианты региона. Уточните регион и год.' : 'Укажите регион и отчётный год.');
   if (row.layout_pending) blockers.push(row.layout_issue || 'Файлы ожидают раскладки по папкам.');
-  if (!row.parsed) blockers.push('Письмо ещё обрабатывается.');
+  if (!row.parsed) blockers.push(row.import_issue || 'Письмо ещё обрабатывается.');
   if (row.links.some((link) => !link.confirmed && link.status !== 'ignored')) {
     blockers.push('Завершите загрузку файлов по открытым ссылкам.');
   }
@@ -972,6 +972,8 @@ async function pollWorkspace() {
     const [progress, ...other] = await Promise.allSettled([request('/api/mail-progress'), updateMailStatus(), loadInbox()]);
     if (progress.status === 'fulfilled') renderHistory(progress.value);
     if ([progress, ...other].some((entry) => entry.status === 'rejected')) throw new Error('Сервер недоступен');
+    const listed = state.inbox.find((row) => row.id === state.letter?.id);
+    if (listed && listed.revision !== state.letter.revision) await openLetter(listed.id, false, true);
   } catch {
     $('#mail-indicator').title = 'Сервер недоступен';
   } finally {

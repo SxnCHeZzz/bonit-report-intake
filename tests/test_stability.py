@@ -2,20 +2,22 @@
 
 import concurrent.futures
 import csv
+import errno
 import hashlib
 import io
 import json
 import sqlite3
 import tempfile
 import threading
+import time
 import unittest
 import zipfile
-from contextlib import closing
+from contextlib import closing, contextmanager
 from email.message import EmailMessage
 from http.cookiejar import CookieJar
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 from urllib.request import HTTPCookieProcessor, Request, build_opener
 
@@ -24,8 +26,8 @@ from bonit.archives import ArchiveError, Budget, checked_path
 from bonit.layout import extended_windows_path
 from bonit.model import MARKER, Register, effective_format, safe_name
 from bonit.register_export import atomic_output, export_csv, publish_snapshot
-from bonit.rules import classify, suggested_region
-from bonit.web import SCHEMA, OperatorRegister, Workspace
+from bonit.rules import classify, reporting_period, suggested_region
+from bonit.web import SCHEMA, Handler, OperatorRegister, Workspace
 from bonit.web_accounts import load_accounts, new_hash
 from bonit.web_registry import RegistryLocation, migrate_registry
 
@@ -362,15 +364,15 @@ class RegistryStabilityTests(unittest.TestCase):
             with patch('bonit.register_export.atomic_output', side_effect=failure_on_database):
                 with self.assertRaisesRegex(OSError, 'unavailable'):
                     publish_snapshot(register)
-            self.assertEqual(list(snapshots.iterdir()), [snapshots / first])
-            self.assertEqual(len(list(snapshots.parent.glob('*.csv'))), 2)
+            self.assertEqual(list(snapshots.iterdir()), [(snapshots / first).parent])
+            self.assertEqual(len(list((snapshots / first).parent.glob('*.csv'))), 2)
             self.assertEqual((snapshots / first).read_bytes(), original_bytes)
             with closing(sqlite3.connect(snapshots / first)) as db:
                 self.assertEqual(db.execute('PRAGMA integrity_check').fetchone()[0], 'ok')
             second = publish_snapshot(register)
             self.assertNotEqual(first, second)
-            self.assertEqual(len(list(snapshots.glob('*.sqlite3'))), 2)
-            self.assertEqual(len(list(snapshots.parent.glob('*.csv'))), 4)
+            self.assertEqual(len(list(snapshots.glob('*/*.sqlite3'))), 2)
+            self.assertEqual(len(list(snapshots.glob('*/*.csv'))), 4)
 
     def test_scheduled_snapshot_retries_failure_and_runs_once_for_a_day(self):
         location = self.open_location()
@@ -379,7 +381,8 @@ class RegistryStabilityTests(unittest.TestCase):
         stop = SimpleNamespace(cycles=0)
         stop.is_set = lambda: stop.cycles >= 3
         stop.wait = lambda _: setattr(stop, 'cycles', stop.cycles + 1)
-        server = SimpleNamespace(import_lock=threading.RLock(),stop=stop, lock=threading.RLock(), register=lambda: self.open_register(location))
+        server = SimpleNamespace(import_lock=threading.RLock(), stop=stop, lock=threading.RLock(),
+                                 register=lambda: self.open_register(location), cleanup_uploads=lambda: None)
         attempts = 0
 
         def first_snapshot_fails(register):
@@ -395,7 +398,7 @@ class RegistryStabilityTests(unittest.TestCase):
         self.assertEqual(server.storage_status, '')
         with self.open_register(location) as register:
             self.assertIsNotNone(register.db.execute("SELECT value FROM metadata WHERE key='snapshot_day'").fetchone())
-        self.assertEqual(len(list(self.documents.glob('Реестр отчётности/Резервные копии/*.sqlite3'))), 1)
+        self.assertEqual(len(list(self.documents.glob('Реестр отчётности/Резервные копии/*/*.sqlite3'))), 1)
 
     def test_migration_backfills_form_and_does_not_change_version_three(self):
         from bonit import model
@@ -655,3 +658,243 @@ class RegistryStabilityTests(unittest.TestCase):
                     self.assertEqual(sorted(job.result()[0] for job in results), [200, 409])
             finally:
                 server.shutdown()
+
+    def test_confirmed_mail_recovers_from_original_after_interruption(self):
+        raw = message()
+        location = self.open_location()
+        with self.open_register(location) as register:
+            def interrupt_before_original(step):
+                if step == 'Сохранение исходного письма':
+                    raise InterruptedMove()
+
+            with self.assertRaises(InterruptedMove):
+                register.ingest(raw, 'eml:interrupted-original', region='12', progress=interrupt_before_original)
+            ident = register.db.execute('SELECT id FROM emails').fetchone()[0]
+        location.close()
+
+        with self.open_register(self.open_location()) as register:
+            register.recover_web()
+            row, files, _ = register.detail(ident, classify=False)
+            self.assertTrue(row['parsed'])
+            self.assertEqual(len(files), 2)
+            original = next(row for row in files if row['source'] == 'original')
+            self.assertEqual(register.file_path(original).read_bytes(), raw)
+            self.assertEqual(register.ingest(raw, 'eml:interrupted-original'), ident)
+            self.assertEqual(register.db.execute('PRAGMA foreign_key_check').fetchall(), [])
+
+    def test_original_survives_rollback_before_imap_letter_is_registered(self):
+        raw = message()
+        location = self.open_location()
+        with self.open_register(location) as register:
+            with patch.object(register, 'audit', side_effect=InterruptedMove), self.assertRaises(InterruptedMove):
+                register.ingest(raw, 'imap:interrupted-transaction', region='12')
+            self.assertEqual(register.db.execute('SELECT count(*) FROM emails').fetchone()[0], 0)
+        location.close()
+        with self.open_register(self.open_location()) as register:
+            register.recover_web()
+            mail = register.db.execute('SELECT id,parsed FROM emails').fetchone()
+            self.assertTrue(mail['parsed'])
+            self.assertEqual(register.ingest(raw, 'imap:interrupted-transaction'), mail['id'])
+            self.assertEqual(register.db.execute('SELECT count(*) FROM import_queue').fetchone()[0], 0)
+
+    def test_transient_nested_archive_recovers_and_preserves_children(self):
+        raw_zip = io.BytesIO()
+        with zipfile.ZipFile(raw_zip, 'w') as archive:
+            archive.writestr('kept.csv', b'already extracted')
+            archive.writestr('later.csv', b'pending write')
+        outer = io.BytesIO()
+        with zipfile.ZipFile(outer, 'w') as archive:
+            archive.writestr('nested.zip', raw_zip.getvalue())
+        mail = EmailMessage()
+        mail.set_content('Синтетическое письмо')
+        mail.add_attachment(outer.getvalue(), maintype='application', subtype='zip', filename='outer.zip')
+        location = self.open_location()
+        with self.open_register(location) as register:
+            original = register.stage_stream
+
+            def disk_full_once(stream, name, budget=None, **options):
+                if name == 'later.csv':
+                    raise OSError(errno.ENOSPC, 'full')
+                return original(stream, name, budget, **options)
+
+            with patch.object(register, 'stage_stream', side_effect=disk_full_once):
+                ident = register.ingest(mail.as_bytes(), 'imap:err28', region='12', period='2025')
+            files = {f['name']: f for f in register.detail(ident, classify=False)[1]}
+            self.assertEqual(files['nested.zip']['archive_state'], 'pending')
+            kept = files['kept.csv']['id']
+            pending = register.db.execute('SELECT retry_at FROM archive_retries').fetchall()
+            self.assertTrue(pending)
+            self.assertTrue(all(entry[0] > time.time() for entry in pending))
+            register.recover_web()
+            self.assertFalse(any(f['name'] == 'later.csv' for f in register.detail(ident, classify=False)[1]))
+        location.close()
+        with self.open_register(self.open_location()) as register:
+            with patch('time.time', return_value=time.time() + 3600):
+                register.recover_web()
+            files = {f['name']: f for f in register.detail(ident, classify=False)[1]}
+            self.assertEqual(files['kept.csv']['id'], kept)
+            self.assertEqual(register.file_path(files['later.csv']).read_bytes(), b'pending write')
+            self.assertEqual(files['nested.zip']['archive_state'], 'done')
+            self.assertEqual(register.db.execute('PRAGMA foreign_key_check').fetchall(), [])
+
+    def test_recovery_removes_only_unreferenced_staging_files(self):
+        with self.open_register(self.open_location()) as register:
+            ident = register.ingest(message(), 'eml:spare', region='12')
+            row = register.detail(ident, classify=False)[1][-1]
+            (register.stage / row['stage_path']).touch()
+            unrelated = register.stage / 'unrelated.txt'
+            unrelated.write_bytes(b'leave in place')
+            temporary = register.stage / ('f' * 32 + '-stale-original.eml')
+            temporary.write_bytes(b'incomplete')
+            register.recover_web()
+            self.assertFalse(temporary.exists())
+            self.assertTrue(unrelated.exists())
+
+    def test_cleanup_respects_active_uploads_and_shared_budget(self):
+        stale = self.profile / 'bonit-upload-ffffff_3'
+        stale.mkdir()
+        (stale / 'upload').write_bytes(b'incomplete')
+        with Workspace(0, self.profile, self.documents) as server:
+            self.assertFalse(stale.exists())
+            with patch('bonit.web.TEMPORARY_LIMIT', 8):
+                with server.temporary_capacity(5), server.upload_directory() as active:
+                    server.cleanup_uploads()
+                    self.assertTrue(active.is_dir())
+                    with self.assertRaisesRegex(ValueError, 'других передач'), server.temporary_capacity(4):
+                        pass
+                self.assertFalse(active.exists())
+                with server.temporary_capacity(8):
+                    self.assertEqual(server.temporary_bytes, 8)
+
+    def test_snapshot_is_committed_as_one_generation(self):
+        with self.open_register(self.open_location()) as register:
+            register.ingest(message(), 'eml:snapshot-generation', region='12')
+            root = self.documents / 'Реестр отчётности' / 'Резервные копии'
+            first = publish_snapshot(register)
+            def interrupt(target, source):
+                atomic_output(target, source)
+                raise InterruptedMove()
+            with patch('bonit.register_export.atomic_output', side_effect=interrupt):
+                with self.assertRaises(InterruptedMove):
+                    publish_snapshot(register)
+            register.recover_web()
+            second = publish_snapshot(register)
+            self.assertNotEqual(first, second)
+            generations = sorted(path for path in root.iterdir() if not path.name.startswith('.'))
+            self.assertEqual(len(generations), 2)
+            for generation in generations:
+                self.assertEqual(len(list(generation.glob('*.csv'))), 2)
+                with closing(sqlite3.connect(next(generation.glob('*.sqlite3')))) as db:
+                    self.assertEqual(db.execute('PRAGMA integrity_check').fetchone()[0], 'ok')
+                    self.assertEqual(db.execute('PRAGMA foreign_key_check').fetchall(), [])
+
+    def test_conflicting_direction_year_and_region_require_operator(self):
+        self.assertEqual(classify('лист.txt', 'Молочный скот/Мясной скот/лист.txt')[1], '')
+        self.assertEqual(reporting_period('Отчёт за 2024', 'Актуальный отчёт за 2025'), '')
+        self.assertEqual(suggested_region('16 регион', [], 'Отдел Минсельхоз УР')[0], '')
+
+    def test_csv_inherits_cloud_link_and_walks_by_parent(self):
+        with self.open_register(self.open_location()) as register:
+            mail = EmailMessage()
+            mail.set_content('https://disk.yandex.ru/d/fixture')
+            ident = register.ingest(mail.as_bytes(), 'eml:linked-nested', region='12')
+            link = register.detail(ident, classify=False)[2][0]
+            contents = self.root / 'cloud.zip'
+            child = io.BytesIO()
+            with zipfile.ZipFile(child, 'w') as archive:
+                archive.writestr('folder/report.csv', b'report')
+            with zipfile.ZipFile(contents, 'w') as archive:
+                archive.writestr('nested.zip', child.getvalue())
+            register.add_manual(ident, contents, link['id'], relative_name='Folder/cloud.zip')
+            result = export_csv(register.db, 'files', {'12'}).decode('utf-8-sig')
+            rows = list(csv.reader(io.StringIO(result), delimiter=';'))
+            nested = next(row for row in rows if row[-2].endswith('/folder/report.csv'))
+            self.assertEqual(nested[-1], str(link['id']))
+            self.assertEqual(len(list(csv.reader(
+                io.StringIO(export_csv(register.db, 'files', {'13'}).decode('utf-8-sig')), delimiter=';'))), 1)
+            plan = [r[3] for r in register.db.execute('EXPLAIN QUERY PLAN SELECT * FROM file_registry')]
+            self.assertTrue(any('SEARCH child' in step and 'file_parent' in step for step in plan), plan)
+
+    def test_disconnected_client_is_not_sent_a_second_response(self):
+        handler = object.__new__(Handler)
+        handler.path, handler.command = '/api/health', 'GET'
+        handler.allowed = lambda: True
+        handler.reply_headers = Mock(side_effect=BrokenPipeError)
+        handler.run_request(lambda path: handler.json({'ok': True}))
+        handler.reply_headers.assert_called_once()
+
+    @contextmanager
+    def audit_http(self):
+        with Workspace(0, self.profile, self.documents) as server:
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            base = f'http://127.0.0.1:{server.server_port}'
+            opener = build_opener(HTTPCookieProcessor(CookieJar()))
+            def request(path, data=None, headers=None):
+                if isinstance(data, dict):
+                    data = json.dumps(data).encode()
+                try:
+                    response = opener.open(Request(base + path, data,
+                        {'X-Bonit-Request': 'workspace', **(headers or {})}), timeout=10)
+                except HTTPError as error:
+                    response = error
+                with response:
+                    return response.code, response.read()
+            try:
+                code, _ = request('/api/login', {'email': 'audit@example.test',
+                                                'password': 'fixture-only test', 'setup': True})
+                self.assertEqual(code, 200)
+                yield server, request
+            finally:
+                server.shutdown()
+                thread.join()
+
+    def test_corrupted_document_is_refused_and_verified_copy_restores_original_id(self):
+        original = b'%PDF-1.4\nSynthetic fixture\n'
+        mail = EmailMessage()
+        mail.set_content('Пример письма за 2025 год')
+        mail.add_attachment(original, maintype='application', subtype='pdf', filename='sample.pdf')
+        with self.audit_http() as (server, request):
+            code, response = request('/api/eml', mail.as_bytes(), {'X-File-Name': 'fixture.eml'})
+            self.assertEqual(code, 200)
+            email_id = json.loads(response)['id']
+            with server.import_lock, server.lock, server.register() as register:
+                row = register.detail(email_id, classify=False)[1][-1]
+                target = register.file_path(row)
+                reserve = register.stage / row['stage_path']
+                reserve.write_bytes(original)
+            route = f"/api/files/{row['id']}"
+            send = Handler.send_download
+            def damage_after_verification(handler, record, source, copy):
+                target.write_bytes(original[:-1] + b'!')
+                return send(handler, record, source, copy)
+            with patch.object(Handler, 'send_download', damage_after_verification):
+                self.assertEqual(request(route + '/source'), (200, original))
+            self.assertNotEqual(request(route)[0], 200)
+            self.assertNotEqual(request(route + '/source')[0], 200)
+            with server.import_lock, server.lock, server.register() as register:
+                broken = register.file(row['id'])
+                self.assertNotEqual(broken['state'], 'stored')
+                self.assertEqual(broken['sha256'], hashlib.sha256(original).hexdigest())
+                register.retry_file(row['id'])
+                self.assertEqual(register.file(row['id'])['email_id'], email_id)
+            self.assertEqual(request(route + '/source'), (200, original))
+            self.assertEqual(request(route), (200, original))
+            with server.import_lock:
+                target.rename(target.with_name('before_missing.pdf'))
+                code, payload = request(route)
+                self.assertNotEqual(code, 200)
+                self.assertIn('отсутствует', json.loads(payload)['error'])
+                with server.lock, server.register() as register:
+                    self.assertEqual(register.file(row['id'])['state'], 'missing')
+                    register.retry_file(row['id'])
+                self.documents.rename(self.root / 'offline-documents')
+                try:
+                    code, payload = request(route)
+                    self.assertNotEqual(code, 200)
+                    self.assertIn('Хранилище недоступно', json.loads(payload)['error'])
+                finally:
+                    (self.root / 'offline-documents').rename(self.documents)
+                with server.lock, server.register() as register:
+                    register.retry_file(row['id'])
+            self.assertEqual(request(route + '/source'), (200, original))

@@ -10,13 +10,14 @@ from xml.etree import ElementTree as ET
 from zipfile import BadZipFile, ZipFile
 
 from .regions import normalized
-from .rules import CONFLICTING_PATH, classify
+from .rules import (
+    ARCHIVAL_COPY, CONFLICTING_DIRECTION, CONFLICTING_FORM, CONFLICTING_PATH, TABULAR,
+    classify, form_direction, form_kind, named_forms, tokens,
+)
 
-EXTENSIONS = frozenset({'.xlsx', '.xlsm', '.xls', '.csv', '.pdf'})
+EXTENSIONS = TABULAR
 CAP = 24 * 1024**2
 SCAN_BYTES = 96 * 1024**2
-MARKER = re.compile(r'(?<![а-яa-z0-9])(крс|лаб)[\s.№_—–-]*(\d{1,2})(?:[.,](\d))?(?!\d)', re.I)
-RANGE_END = re.compile(r'\s*[-–—]\s*\d{1,2}(?:[.,]\d)?(?!\d)')
 INTERNAL_NUMBER = re.compile(r'^приложение\s*№?\s*(\d{1,2}(?:[.,]\d)?)(?![\d.])(?:\s*\(|\s*$)')
 SHEET_NS = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'
 LINK_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
@@ -24,16 +25,6 @@ LINK_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
 
 def clean(value):
     return ' '.join(normalized(str(value)).split())
-
-
-def tokens(value):
-    codes = set()
-    for marker in MARKER.finditer(value):
-        if RANGE_END.match(value, marker.end()):
-            continue
-        group, number, sub = marker.groups()
-        codes.add(f'{"КРС" if group.lower() == "крс" else "Лаб"}-{number}{"." + sub if sub else ""}')
-    return codes
 
 
 SIGNATURES = {
@@ -72,19 +63,20 @@ SUMMARY_TITLES = (
 )
 
 
-def document_header(rows):
+def document_types(rows):
     head = ' | '.join(value for row in rows[:8] for value in row)
+    kinds = set()
     if 'список кодов районов и организаций' in head and 'код региона' in head:
-        return 'Коды районов и хозяйств'
+        kinds.add('Коды районов и хозяйств')
     if 'список кодификаторов районов' in head and 'код региона' in head:
-        return 'Коды районов'
+        kinds.add('Коды районов')
     if 'список кодификаторов организаций' in head and 'наименование района' in head:
-        return 'Коды хозяйств'
+        kinds.add('Коды хозяйств')
     if any(title in head for title in SUMMARY_TITLES) and all(
         word in head for word in ('племзаводы', 'племрепродукторы')
     ):
-        return 'Региональный свод'
-    return ''
+        kinds.add('Региональный свод')
+    return kinds
 
 
 @dataclass(frozen=True)
@@ -191,40 +183,48 @@ def sheet_type(rows):
         if opposite not in text and all(phrase in text for phrase in (SIGNATURES[f'КРС-{number}'][0],
                                                                      SIGNATURES[f'КРС-{number}'][2])):
             return {f'КРС-{number}'}
+    found = set()
     for row in rows[:8]:
         fields = ' | '.join(row)
         if not all(token in fields for token in ('порода', 'хозяйство', 'область', 'номер')):
             continue
         milk = 'удой' in fields and ('лактац' in fields or 'жир' in fields)
         meat = '205' in fields and 'отъема' in fields
-        return ({'КРС-8'} if milk else set()) | ({'КРС-9'} if meat else set())
-    return set()
+        if milk:
+            found.add('КРС-8')
+        if meat:
+            found.add('КРС-9')
+    return found
 
 
-def workbook_types(path, documents=None):
+def sheet_labels(title, rows, codes):
+    labels = tokens(title)
+    cattle = any(code.startswith('КРС-') for code in codes)
+    for row in rows[:4]:
+        for value in row:
+            if value.startswith('приложение'):
+                labels.update(tokens(value))
+                if cattle and (match := INTERNAL_NUMBER.match(value)):
+                    labels.add(f'КРС-{match[1].replace(",", ".")}')
+    return labels
+
+
+def workbook_types(path, documents, labels):
     confirmed, disputed = set(), False
     for title, grid in Spreadsheet(path).sheets():
         rows = [[clean(value) for value in row.values()] for row in grid[:24]]
+        documents.update(document_types(rows))
         found = sheet_type(rows)
         if not found:
-            if documents is not None and (kind := document_header(rows)):
-                documents.add(kind)
             continue
-        identifiers = tokens(title)
-        if len(found) == 1:
-            code = next(iter(found))
-            for row in rows[:4]:
-                for value in row:
-                    if value.startswith('приложение'):
-                        identifiers.update(tokens(value))
-                        if code.startswith('КРС-') and (match := INTERNAL_NUMBER.match(value)):
-                            identifiers.add(f'КРС-{match[1].replace(",", ".")}')
-        disputed |= bool(identifiers - found)
+        identifiers = sheet_labels(title, rows, found)
+        labels.update(identifiers)
+        disputed |= len(found) > 1 or bool(identifiers - found)
         confirmed.update(found)
     return confirmed, disputed
 
 
-def xls_types(path, documents):
+def xls_types(path, documents, labels):
     if path.stat().st_size > CAP:
         raise ValueError('Превышен лимит анализа XLS')
     try:
@@ -239,12 +239,13 @@ def xls_types(path, documents):
                 sheet = workbook.sheet_by_index(index)
                 rows = [[clean(value) for value in sheet.row_values(row, end_colx=64)]
                         for row in range(min(24, sheet.nrows))]
+                documents.update(document_types(rows))
                 codes = sheet_type(rows)
                 if codes:
-                    disputed |= bool(tokens(sheet.name) - codes)
+                    identifiers = sheet_labels(sheet.name, rows, codes)
+                    labels.update(identifiers)
+                    disputed |= len(codes) > 1 or bool(identifiers - codes)
                     confirmed.update(codes)
-                elif kind := document_header(rows):
-                    documents.add(kind)
                 workbook.unload_sheet(index)
             return confirmed, disputed
         finally:
@@ -253,7 +254,7 @@ def xls_types(path, documents):
         raise ValueError('Не удалось прочитать заголовки XLS') from error
 
 
-def csv_types(path, documents=None):
+def csv_types(path, documents, labels):
     if path.stat().st_size > CAP:
         raise ValueError('Превышен лимит анализа CSV')
     with path.open('rb') as source:
@@ -270,14 +271,14 @@ def csv_types(path, documents=None):
             continue
         if not any(len(row) >= 4 for row in rows):
             continue
+        documents.update(document_types(rows))
         if codes := sheet_type(rows):
+            labels.update(sheet_labels('', rows, codes))
             return codes
-        if documents is not None and (kind := document_header(rows)):
-            documents.add(kind)
     return set()
 
 
-def pdf_types(path, documents=None):
+def pdf_types(path, documents, labels):
     if path.stat().st_size > CAP:
         return set()
     try:
@@ -289,10 +290,13 @@ def pdf_types(path, documents=None):
         reader = PdfReader(path)
         if reader.is_encrypted:
             return set()
-        text = clean(' '.join(reader.pages[i].extract_text() or '' for i in range(min(3, len(reader.pages)))))
+        pages = [reader.pages[i].extract_text() or '' for i in range(min(3, len(reader.pages)))]
+        text = clean(' '.join(pages))
         codes = type_signatures(text)
-        if not codes and documents is not None and (kind := document_header([[text]])):
-            documents.add(kind)
+        documents.update(document_types([[text]]))
+        if codes:
+            lines = [[clean(line)] for line in pages[0].splitlines() if line.strip()]
+            labels.update(sheet_labels('', lines, codes))
         return codes
     except PyPdfError:
         return set()
@@ -301,49 +305,76 @@ def pdf_types(path, documents=None):
 def classify_content(path, name, relative_name, extension):
     if extension not in EXTENSIONS:
         return None
-    current, _, _, _, evidence = classify(name, relative_name)
-    if evidence == CONFLICTING_PATH:
-        return FileType(evidence=evidence)
+    current, direction, _, qualifier, evidence = classify(name, relative_name)
+    if evidence == ARCHIVAL_COPY:
+        return None
     if extension == '.pdf' and current in {'Сопроводительное письмо', 'Пояснение'}:
         return None
     path = Path(path)
-    named = tokens(name)
-    for folder in relative_name.split('/')[:-1]:
-        if MARKER.fullmatch(folder.strip()):
-            named.update(tokens(folder))
+    named = named_forms(name, relative_name)
     hints = named.intersection(SIGNATURES)
     package_hint = 'приложени' in clean(name)
-    disputed = False
-    documents = set()
+    conflict_form = CONFLICTING_FORM in evidence
+    conflict_kind = CONFLICTING_PATH in evidence
+    conflict_direction = CONFLICTING_DIRECTION in evidence
+    named_result = FileType(current, qualifier, direction, evidence)
+    documents, labels = set(), set()
+    local_conflict = False
     try:
         if extension in {'.xlsx', '.xlsm'}:
-            codes, disputed = workbook_types(path, documents)
+            codes, local_conflict = workbook_types(path, documents, labels)
         elif extension == '.xls':
-            codes, disputed = xls_types(path, documents)
+            codes, local_conflict = xls_types(path, documents, labels)
         elif extension == '.csv':
-            codes = csv_types(path, documents)
+            codes = csv_types(path, documents, labels)
+            local_conflict = len(codes) > 1
         else:
-            codes = pdf_types(path, documents)
+            codes = pdf_types(path, documents, labels)
     except (OSError, ValueError, KeyError, IndexError, ET.ParseError, BadZipFile, RuntimeError):
-        return FileType(evidence='Не удалось завершить анализ содержимого файла') if hints or package_hint else None
-    if not codes:
-        if len(documents) > 1 or (documents and current and current not in documents) or (documents and hints):
-            return FileType(evidence='Заголовки, имя или исходная папка указывают на разные типы')
-        if len(documents) == 1 and not hints and not package_hint:
-            return FileType(next(iter(documents)), evidence='Заголовок и колонки подтверждают тип документа')
-        if not current and len(hints) == 1 and not package_hint:
-            code = next(iter(hints))
-            if code not in {'КРС-8', 'КРС-9'}:
-                return FileType('Приложение', code, evidence=f'Однозначный код формы {code} в имени или каталоге')
-        return None
-    if disputed or named - codes:
-        labels = ', '.join(sorted(codes))
-        return FileType(evidence=f'Наименование противоречит содержимому. По содержимому определяется: {labels}')
-    if len(codes) > 1:
-        return FileType('Комплект приложений', evidence='В файле разные типы приложений')
-    code = next(iter(codes))
-    direction = {'КРС-8': 'молочный', 'КРС-9': 'мясной'}.get(code, '')
+        if hints or package_hint:
+            return FileType(direction=direction, evidence=f'{evidence}; Не удалось завершить анализ содержимого файла')
+        return named_result if conflict_form or conflict_kind or conflict_direction else None
+    if not codes and not documents:
+        return named_result if hints or conflict_form or conflict_kind or conflict_direction else None
+
+    conflict_form |= local_conflict or bool(codes and (named | labels) - codes)
+    directions = set(filter(None, map(form_direction, codes | labels)))
     if direction:
-        return FileType(code, direction=direction, evidence=f'Заголовки и колонки соответствуют типу {code}')
-    direction = {'1': 'молочный', '2': 'мясной'}.get(code[-1], '') if code.startswith('КРС-') and '.' in code else ''
-    return FileType('Приложение', code, direction, f'Заголовки и колонки соответствуют типу {code}')
+        directions.add(direction)
+    conflict_direction |= len(directions) > 1
+    direction = next(iter(directions)) if len(directions) == 1 and not conflict_direction else ''
+    if conflict_form:
+        evidence = f'{CONFLICTING_FORM}; {CONFLICTING_DIRECTION}' if conflict_direction else CONFLICTING_FORM
+        return FileType(direction=direction, evidence=evidence)
+
+    form_kinds = {form_kind(code) for code in codes}
+    package = len(codes) > 1
+    kinds = documents | ({current} if current else set())
+    if codes and current == 'Приложение' and not named and not qualifier:
+        # A bare generic name doesn't distinguish an inventory from other appendices.
+        kinds.discard(current)
+    if package:
+        # Multiple recognized forms constitute a package, including files named after one of its forms.
+        kinds = (kinds - form_kinds) | {'Комплект приложений'}
+    elif codes:
+        kinds.update(form_kinds)
+    conflict_kind |= len(kinds) > 1
+    kind = next(iter(kinds)) if len(kinds) == 1 and not conflict_kind else ''
+
+    details = []
+    if conflict_kind:
+        details.append('Заголовки, имя или исходная папка указывают на разные типы')
+    if conflict_direction:
+        details.append(CONFLICTING_DIRECTION)
+    if conflict_kind or package:
+        qualifier = ''
+    elif codes and kind == 'Приложение':
+        qualifier = next(iter(codes))
+    if not details:
+        if package:
+            details.append('В файле разные типы приложений')
+        elif codes:
+            details.append(f'Заголовки и колонки соответствуют типу {next(iter(codes))}')
+        else:
+            details.append('Заголовок и колонки подтверждают тип документа')
+    return FileType(kind, qualifier, direction, '; '.join(details))

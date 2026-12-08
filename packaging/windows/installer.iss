@@ -38,6 +38,10 @@ Name: "desktopicon"; Description: "Создать ярлык на рабочем
 Source: "..\..\dist\Bonit\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\..\bonit\web_static\bonit.ico"; DestDir: "{app}"; DestName: "bonit-app.ico"; Flags: ignoreversion
 
+[InstallDelete]
+; Inno Setup otherwise keeps the unused Python 3.13 runtime during an upgrade.
+Type: files; Name: "{app}\_internal\python313.dll"
+
 [Icons]
 Name: "{userprograms}\Приём отчётности"; Filename: "{app}\Bonit.exe"; WorkingDir: "{app}"; IconFilename: "{app}\bonit-app.ico"
 Name: "{userdesktop}\Приём отчётности"; Filename: "{app}\Bonit.exe"; WorkingDir: "{app}"; IconFilename: "{app}\bonit-app.ico"; Check: KeepDesktopShortcut

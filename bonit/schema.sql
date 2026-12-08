@@ -50,6 +50,16 @@ CREATE TABLE IF NOT EXISTS email_sources (
     received TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS email_sources_letter ON email_sources(email_id);
+CREATE TABLE IF NOT EXISTS import_queue (
+    origin TEXT PRIMARY KEY NOT NULL, sha256 TEXT NOT NULL, stage_path TEXT NOT NULL UNIQUE,
+    region TEXT NOT NULL, received TEXT NOT NULL, period TEXT NOT NULL,
+    retry_at INTEGER NOT NULL DEFAULT 0, issue TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS archive_retries (
+    file_id TEXT PRIMARY KEY REFERENCES files(id), retry_at INTEGER NOT NULL,
+    failures INTEGER NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS files_link ON files(link_id);
 CREATE INDEX IF NOT EXISTS emails_region_period ON emails(region,period);
 CREATE TABLE IF NOT EXISTS region_folders (

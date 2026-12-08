@@ -3,15 +3,21 @@
 import csv
 import io
 import os
+import re
 import shutil
 import sqlite3
 import tempfile
+import uuid
 from contextlib import closing, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 
 from .model import SOURCE_FOLDERS
 from .publication import publish_exclusive
+
+BACKUP_DIRECTORY = 'Реестр отчётности/Резервные копии'
+LOCAL_SNAPSHOT_PREFIX = '.bonit-snapshot-local-'
+PENDING_SNAPSHOT_PREFIX = '.bonit-snapshot-pending-'
 
 EXPORTS = {
     'emails': ('email_registry', 'Реестр писем.csv', (
@@ -74,36 +80,60 @@ def export_csv(db, kind, regions=None):
     return output.getvalue().encode('utf-8-sig')
 
 
+def cleanup_pending_snapshots(register):
+    """Run while holding the same workspace lock as snapshot publication."""
+    _remove_pending_snapshots(register.data, LOCAL_SNAPSHOT_PREFIX)
+    register.verify_storage()
+    _remove_pending_snapshots(register.checked_storage_path(BACKUP_DIRECTORY), PENDING_SNAPSHOT_PREFIX)
+
+
+def _remove_pending_snapshots(parent, prefix):
+    with suppress(FileNotFoundError), os.scandir(parent) as entries:
+        for entry in entries:
+            if (entry.name.startswith(prefix) and re.fullmatch('[0-9a-f]{32}', entry.name[len(prefix):])
+                    and entry.is_dir(follow_symlinks=False)):
+                path = Path(entry.path)
+                if not getattr(path, 'is_junction', lambda: False)():
+                    shutil.rmtree(path)
+
+
 def publish_snapshot(register):
     register.verify_storage()
-    destination = register.checked_storage_path('Реестр отчётности')
-    backups = register.checked_storage_path('Реестр отчётности/Резервные копии')
+    backups = register.checked_storage_path(BACKUP_DIRECTORY)
     backups.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=register.data) as folder:
-        local = Path(folder) / 'register.sqlite3'
+    ident = uuid.uuid4().hex
+    workspace = register.data / (LOCAL_SNAPSHOT_PREFIX + ident)
+    pending = backups / (PENDING_SNAPSHOT_PREFIX + ident)
+    workspace.mkdir(mode=0o700)
+    try:
+        local = workspace / 'register.sqlite3'
         with closing(sqlite3.connect(local)) as snapshot:
             register.db.backup(snapshot)
-            if snapshot.execute('PRAGMA integrity_check').fetchone()[0] != 'ok' or snapshot.execute(
-                'PRAGMA foreign_key_check').fetchone():
+            # Keep the published database usable as a standalone file.
+            if (snapshot.execute('PRAGMA journal_mode=DELETE').fetchone()[0] != 'delete'
+                    or snapshot.execute('PRAGMA integrity_check').fetchone()[0] != 'ok'
+                    or snapshot.execute('PRAGMA foreign_key_check').fetchone()):
                 raise OSError('Резервная копия не прошла проверку SQLite')
-            exports = {name: export_csv(snapshot, kind) for kind, (_, name, _) in EXPORTS.items()}
-        timestamp = datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S-%fZ')
-        target = backups / f'Реестр {timestamp}.sqlite3'
-        published = []
+            for kind, (_, name, _) in EXPORTS.items():
+                (workspace / name).write_bytes(export_csv(snapshot, kind))
+
+        pending.mkdir(mode=0o700)
         try:
-            for name, content in exports.items():
-                csv_file = Path(folder) / name
-                csv_file.write_bytes(content)
-                manifest_file = destination / f'{timestamp} — {name}'
-                atomic_output(manifest_file, csv_file)
-                published.append(manifest_file)
-            atomic_output(target, local)
-        except OSError:
-            for published_file in published:
-                with suppress(OSError):
-                    published_file.unlink()
-            raise
-    return target.name
+            for _, name, _ in EXPORTS.values():
+                atomic_output(pending / name, workspace / name)
+            atomic_output(pending / local.name, local)
+            timestamp = datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S-%fZ')
+            target = backups / f'Реестр {timestamp}-{ident}'
+            register.verify_storage()
+            # The rename within one directory publishes the complete generation at once.
+            pending.rename(target)
+        finally:
+            with suppress(OSError):
+                shutil.rmtree(pending)
+    finally:
+        with suppress(OSError):
+            shutil.rmtree(workspace)
+    return f'{target.name}/{local.name}'
 
 
 def atomic_output(target, source):

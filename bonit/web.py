@@ -1,18 +1,20 @@
 """Local browser workspace backed by the existing Bonit register."""
 
 import argparse
+import hashlib
 import imaplib
 import json
 import logging
 import os
 import re
+import shutil
 import ssl
 import sqlite3
 import sys
 import tempfile
 import threading
 import time
-from contextlib import closing, nullcontext, suppress
+from contextlib import closing, contextmanager, nullcontext, suppress
 from datetime import datetime, timezone
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -21,10 +23,10 @@ from urllib.parse import quote, unquote, urlsplit
 
 from . import __version__, imap, web_config, web_mail
 from .appendices import SIGNATURES
-from .archives import MAX_FILE
+from .archives import CHUNK, MAX_FILE
 from .layout import regional_candidates
 from .message import web_link
-from .model import MAX_EMAIL, Register, attachment_label, upload_relative_path
+from .model import INTEGRITY_ISSUE, MAX_EMAIL, MISSING_FILE, Register, attachment_label, upload_relative_path
 from .register_export import EXPORTS, STATUS_LABELS, export_csv, publish_snapshot
 from .regions import REGIONS, region_label
 from .rules import KINDS
@@ -38,6 +40,9 @@ STATIC = Path(__file__).with_name('web_static')
 REPORT_FORMS = ('КРС-3', 'КРС-5', 'КРС-6', *(code for code in SIGNATURES if code not in {'КРС-8', 'КРС-9'}))
 ASSETS = {'/': ('index.html', 'text/html'), '/app.css': ('app.css', 'text/css'),
           '/app.js': ('app.js', 'text/javascript'), '/favicon.ico': ('bonit.ico', 'image/vnd.microsoft.icon')}
+TEMPORARY_LIMIT = 2 * MAX_FILE
+UPLOAD_TEMPORARY = re.compile(r'bonit-upload-[a-z0-9_]{8}')
+CLIENT_ERRORS = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError)
 SCHEMA = '''
 CREATE TABLE IF NOT EXISTS web_letters (
     email_id TEXT PRIMARY KEY REFERENCES emails(id), informational INTEGER NOT NULL DEFAULT 0,
@@ -50,6 +55,10 @@ CREATE TABLE IF NOT EXISTS web_mail_queue (folder TEXT, epoch TEXT, uid INTEGER,
 
 
 class StaleRevision(ValueError):
+    pass
+
+
+class ClientDisconnected(Exception):
     pass
 
 
@@ -98,6 +107,7 @@ def detail(register, ident):
     layout = register.db.execute('SELECT issue FROM layout_queue WHERE email_id=?', (ident,)).fetchone()
     evidence = set(filter(None, mail['region_evidence'].split(', ')))
     result.update(body=mail['body'], region_confirmed=mail['region_confirmed'], parsed=mail['parsed'],
+                  import_issue=register.import_issue(mail),
                   region_conflict=not mail['region_confirmed'] and bool(evidence - {mail['region']}),
                   status=status, layout_pending=layout is not None, layout_issue=layout['issue'] if layout else '',
                   completed=status == 'done')
@@ -137,7 +147,7 @@ class OperatorRegister(Register):
 
 class Workspace(ThreadingHTTPServer):
     def __init__(self, port, data, storage, *, bind='127.0.0.1', accounts=None, tls=None, hosts=(), defer_setup=False):
-        self.data = data
+        self.data = Path(data).resolve()
         self.lock = threading.RLock()
         self.stop = threading.Event()
         self.mail_cancel = threading.Event()
@@ -146,12 +156,15 @@ class Workspace(ThreadingHTTPServer):
         self.mail_revision = 0
         self.import_lock = threading.RLock()
         self.uploading_letters = set()
+        self.temporary_lock = threading.Lock()
+        self.temporary_bytes = 0
+        self.active_uploads = set()
         self.mail_busy = False
         self.mail_stage_name = 'Ожидание'
         self.mail_stage_started = ('Ожидание', time.monotonic())
         self.mail_timings = {}
         self.history_issue = ''
-        self.access = SessionStore(data, accounts)
+        self.access = SessionStore(self.data, accounts)
         self.local_setup = bind == '127.0.0.1'
         if not self.local_setup and not (tls and hosts and not self.access.needs_setup()):
             raise ValueError('Для сетевого доступа требуются HTTPS, имя сервера и настроенный администратор')
@@ -184,6 +197,7 @@ class Workspace(ThreadingHTTPServer):
             if self.registry is not None:
                 return
             self.registry = RegistryLocation(self.data, self.initial_storage, SCHEMA)
+            self.cleanup_uploads()
             with self.register() as register, register.db:
                 register.db.execute("""UPDATE files SET kind='Служебный файл', evidence='Служебные настройки Бонмилк'
                     WHERE source='extracted' AND lower(name)='bonmilk.ini' AND kind='' AND review='pending'""")
@@ -203,6 +217,43 @@ class Workspace(ThreadingHTTPServer):
         instance = (OperatorRegister(self.data, self.storage, operator, **options)
                     if operator else Register(self.data, self.storage, **options))
         return closing(instance)
+
+    @contextmanager
+    def temporary_capacity(self, size):
+        with self.temporary_lock:
+            if self.temporary_bytes + size > TEMPORARY_LIMIT:
+                raise ValueError('Дождитесь завершения других передач файлов и попробуйте снова')
+            self.temporary_bytes += size
+        try:
+            yield
+        finally:
+            with self.temporary_lock:
+                self.temporary_bytes -= size
+
+    @contextmanager
+    def upload_directory(self):
+        with self.temporary_lock:
+            directory = tempfile.TemporaryDirectory(prefix='bonit-upload-', dir=self.data)
+            path = Path(directory.name)
+            self.active_uploads.add(path)
+        try:
+            yield path
+        finally:
+            with self.temporary_lock:
+                try:
+                    directory.cleanup()
+                finally:
+                    self.active_uploads.discard(path)
+
+    def cleanup_uploads(self):
+        with self.temporary_lock:
+            for path in self.data.iterdir():
+                if (UPLOAD_TEMPORARY.fullmatch(path.name) and path not in self.active_uploads
+                        and not path.is_symlink() and not getattr(path, 'is_junction', lambda: False)() and path.is_dir()):
+                    try:
+                        shutil.rmtree(path)
+                    except OSError as error:
+                        logging.warning('Не удалось удалить временную загрузку: %s', type(error).__name__)
 
     def mail_stage(self, stage):
         now = time.monotonic()
@@ -299,6 +350,7 @@ class Workspace(ThreadingHTTPServer):
         while not self.stop.is_set():
             try:
                 with self.import_lock, self.lock, self.register() as register:
+                    self.cleanup_uploads()
                     register.recover_web()
                     self.storage_status = ''
                     today = datetime.now(timezone.utc).date().isoformat()
@@ -342,8 +394,9 @@ class Handler(BaseHTTPRequestHandler):
         return host in self.server.hosts and (origin is None or origin == f'{self.server.scheme}://{host}')
 
     def reply(self, body, mime, status=200, *, disposition=None):
-        self.reply_headers(len(body), mime, status, disposition=disposition)
-        self.wfile.write(body)
+        with suppress(*CLIENT_ERRORS):
+            self.reply_headers(len(body), mime, status, disposition=disposition)
+            self.wfile.write(body)
 
     def reply_headers(self, length, mime, status=200, *, disposition=None):
         self.send_response(status)
@@ -390,6 +443,8 @@ class Handler(BaseHTTPRequestHandler):
             self.json({'error': str(error), 'category': error.kind, 'stage': error.stage}, status)
         except StaleRevision as error:
             self.json({'error': str(error)}, 409)
+        except ClientDisconnected:
+            return
         except (ValueError, OSError) as error:
             self.json({'error': str(error)}, 400)
         except sqlite3.Error:
@@ -560,34 +615,79 @@ class Handler(BaseHTTPRequestHandler):
             row = register.file(ident)
             self.require_letter(register, row['email_id'])
             if row['state'] != 'stored':
-                raise ValueError('Файл недоступен в хранилище')
+                raise ValueError(row['issue'] or 'Файл недоступен в хранилище')
             if not source and (row['size'] > MAX_EMAIL or row['file_format'] != '.pdf'):
                 raise ValueError('Просмотр доступен для PDF до 80 МиБ')
-            register.verify_storage()
-            stream = register.file_path(row).open('rb')
-        with stream:
-            if source:
-                self.download_source(row, stream)
-                return
-            payload = stream.read(MAX_EMAIL + 1)
-        if len(payload) > MAX_EMAIL or not payload.startswith(b'%PDF-'):
-            raise ValueError('Размер или формат файла изменился')
-        self.reply(payload, 'application/pdf', disposition=f"inline; filename*=UTF-8''{quote(row['name'])}")
+            storage = register.storage
+        with self.server.temporary_capacity(row['size']), tempfile.TemporaryFile(dir=self.server.data) as checked:
+            self.copy_download(row, storage, checked)
+            if not source:
+                if checked.read(5) != b'%PDF-':
+                    raise ValueError('Файл не является PDF')
+                checked.seek(0)
+            with self.server.lock, self.server.register(self.operator) as register:
+                if self.server.access.operator(self.token) != self.operator:
+                    raise PermissionError('Войдите под действующей учётной записью оператора')
+                self.require_letter(register, row['email_id'])
+            self.send_download(row, source, checked)
 
-    def download_source(self, row, stream):
-        size = row['size']
-        if os.fstat(stream.fileno()).st_size != size:
-            raise ValueError('Размер файла изменился')
-        self.reply_headers(size, 'application/octet-stream',
-                           disposition=f"attachment; filename*=UTF-8''{quote(row['name'])}")
-        # A dropped download can be retried. Never send new HTTP headers after the body starts.
-        with suppress(OSError):
-            while size:
-                chunk = stream.read(min(size, 1024 * 1024))
+    def copy_download(self, row, storage, checked):
+        unavailable = 'Хранилище недоступно. Проверьте подключение и повторите.'
+        def problem(state, message):
+            with self.server.lock, self.server.register(self.operator) as register:
+                if register.storage == storage:
+                    register.record_download_problem(row, state, message)
+            logging.warning('Проверка файла %s: %s', row['id'], state)
+            raise ValueError(message)
+
+        with self.server.lock, self.server.register(self.operator) as register:
+            if register.storage != storage:
+                raise ValueError('Папка документов изменилась. Повторите скачивание.')
+            try:
+                register.verify_storage()
+            except (OSError, ValueError):
+                problem('unavailable', unavailable)
+            try:
+                stream = register.file_path(row).open('rb')
+            except FileNotFoundError:
+                problem('missing', MISSING_FILE)
+            except (OSError, ValueError):
+                problem('unavailable', unavailable)
+        hasher = hashlib.sha256()
+        size = 0
+        with stream:
+            while size <= row['size']:
+                try:
+                    chunk = stream.read(min(CHUNK, row['size'] + 1 - size))
+                except OSError:
+                    problem('unavailable', unavailable)
                 if not chunk:
                     break
-                self.wfile.write(chunk)
-                size -= len(chunk)
+                size += len(chunk)
+                hasher.update(chunk)
+                if size <= row['size']:
+                    checked.write(chunk)
+        if size != row['size'] or hasher.hexdigest() != row['sha256']:
+            problem('conflict', INTEGRITY_ISSUE)
+        checked.seek(0)
+
+    def send_download(self, row, source, checked):
+        mime, mode = ('application/octet-stream', 'attachment') if source else ('application/pdf', 'inline')
+        with suppress(*CLIENT_ERRORS):
+            self.reply_headers(row['size'], mime, disposition=f"{mode}; filename*=UTF-8''{quote(row['name'])}")
+            try:
+                while chunk := checked.read(CHUNK):
+                    self.wfile.write(chunk)
+            except CLIENT_ERRORS:
+                return
+            except OSError:
+                logging.exception('Не удалось завершить отправку проверенной копии')
+
+    def read_request_body(self, size):
+        try:
+            return self.rfile.read(size)
+        except CLIENT_ERRORS as error:
+            raise ClientDisconnected from error
 
     def length(self, maximum):
         value = self.headers.get('Content-Length', '')
@@ -604,7 +704,7 @@ class Handler(BaseHTTPRequestHandler):
             self.upload(upload[2], int(upload[3]) if upload[3] else None)
             return
         try:
-            data = json.loads(self.rfile.read(self.length(64 * 1024)))
+            data = json.loads(self.read_request_body(self.length(64 * 1024)))
         except (ValueError, UnicodeError) as error:
             raise ValueError('Не удалось прочитать параметры запроса') from error
         if not isinstance(data, dict):
@@ -665,7 +765,7 @@ class Handler(BaseHTTPRequestHandler):
                 response = {'ok': True}
             elif path == '/api/registry-backup':
                 self.require_admin()
-                response = {'name': publish_snapshot(register)}
+                response = {'name': 'Резервные копии/' + publish_snapshot(register)}
             elif match := re.fullmatch(r'/api/letters/([a-f0-9]{32})/(region|information|complete|link|file|batch)', path):
                 self.require_letter(register, match[1])
                 response = self.update(register, match[1], match[2], data)
@@ -760,13 +860,15 @@ class Handler(BaseHTTPRequestHandler):
         if not original or not ident and not original.lower().endswith('.eml'):
             raise ValueError('Выберите файл письма в формате EML' if not ident else 'Укажите имя файла')
         remaining = self.length(MAX_FILE if ident else MAX_EMAIL)
-        with tempfile.TemporaryDirectory(prefix='bonit-upload-', dir=self.server.data) as directory:
-            path = Path(directory) / 'upload'
+        with self.server.lock, self.server.register(self.operator) as register:
+            self.authorize_upload(register, ident, link)
+        with self.server.temporary_capacity(remaining), self.server.upload_directory() as directory:
+            path = directory / 'upload'
             with path.open('wb') as stream:
                 while remaining:
-                    chunk = self.rfile.read(min(remaining, 1024 * 1024))
+                    chunk = self.read_request_body(min(remaining, CHUNK))
                     if not chunk:
-                        raise ValueError('Загрузка прервалась. Добавьте файл ещё раз.')
+                        raise ClientDisconnected
                     stream.write(chunk)
                     remaining -= len(chunk)
             with self.server.import_lock:
@@ -774,23 +876,32 @@ class Handler(BaseHTTPRequestHandler):
                     response = self.add_uploaded_file(ident, link, path, original, relative)
                 else:
                     with self.server.lock, self.server.register(self.operator) as register:
+                        self.authorize_upload(register, ident, link)
                         profile = web_mail.profile_settings(register)
                         response = {'id': register.import_eml(path, period=profile['period'] or web_mail.previous_year())}
         self.json(response)
 
+    def authorize_upload(self, register, ident, link):
+        actor = self.server.access.operator(self.token)
+        if actor is None or actor != self.operator:
+            raise PermissionError('Войдите под действующей учётной записью оператора')
+        if not ident:
+            self.require_admin()
+            return None
+        self.require_letter(register, ident)
+        mail = register.db.execute('SELECT * FROM emails WHERE id=?', (ident,)).fetchone()
+        if not mail['parsed']:
+            raise ValueError(register.import_issue(mail)
+                             or 'Дождитесь окончания первоначального импорта письма')
+        if link is not None and not register.db.execute(
+            "SELECT 1 FROM links WHERE id=? AND email_id=? AND status<>'ignored'", (link, ident)
+        ).fetchone():
+            raise ValueError('Эта ссылка закрыта или принадлежит другому письму')
+        return mail
+
     def add_uploaded_file(self, ident, link, path, original, relative):
         with self.server.lock, self.server.register(self.operator) as register:
-            actor = self.server.access.operator(self.token)
-            if actor is None or actor != self.operator:
-                raise PermissionError('Войдите под действующей учётной записью оператора')
-            self.require_letter(register, ident)
-            mail = register.db.execute('SELECT parsed,revision FROM emails WHERE id=?', (ident,)).fetchone()
-            if not mail['parsed']:
-                raise ValueError('Дождитесь окончания первоначального импорта письма')
-            if link is not None and not register.db.execute(
-                "SELECT 1 FROM links WHERE id=? AND email_id=? AND status<>'ignored'", (link, ident)
-            ).fetchone():
-                raise ValueError('Эта ссылка закрыта или принадлежит другому письму')
+            mail = self.authorize_upload(register, ident, link)
             self.server.uploading_letters.add(ident)
         try:
             with self.server.register(self.operator) as register:

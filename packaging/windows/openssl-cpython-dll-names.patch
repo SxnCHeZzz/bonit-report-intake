@@ -1,0 +1,11 @@
+--- a/Configurations/10-main.conf
++++ b/Configurations/10-main.conf
+@@ -1578,7 +1578,7 @@ my %targets = (
+         sys_id           => "WIN64A",
+         uplink_arch      => 'x86_64',
+         asm_arch         => 'x86_64',
+         perlasm_scheme   => sub { vc_win64a_info()->{perlasm_scheme} },
+-        multilib         => "-x64",
++        multilib         => "",
+     },
+     "VC-WIN32" => {

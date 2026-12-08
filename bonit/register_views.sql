@@ -23,7 +23,9 @@ CREATE VIEW file_registry AS
 WITH RECURSIVE linked(file_id, link_id) AS (
     SELECT id, link_id FROM files WHERE link_id IS NOT NULL
     UNION ALL
-    SELECT child.id, linked.link_id FROM linked JOIN files child ON child.parent_id=linked.file_id
+    -- Look up children by parent to keep each recursive step bounded.
+    SELECT child.id, linked.link_id FROM linked
+    JOIN files child INDEXED BY file_parent ON child.parent_id=linked.file_id
     WHERE child.link_id IS NULL
 )
 SELECT f.id AS file_id, f.email_id, e.region, e.period, f.name AS original_name,
