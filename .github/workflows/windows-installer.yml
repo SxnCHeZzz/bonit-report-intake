@@ -233,6 +233,16 @@ jobs:
           } finally {
             if (-not $server.HasExited) { Stop-Process -Id $server.Id }
           }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/installer/Bonit-Setup-x64.*
+          name: Bonit-Setup-x64
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/installer/Bonit-Windows-runtime.json
+          name: Bonit-Windows-runtime
+          if-no-files-found: error
       - name: Download published upgrade fixtures
         shell: pwsh
         env:
@@ -253,20 +263,11 @@ jobs:
       - name: Verify upgrade and removal from the published installers
         shell: pwsh
         run: |
-          $python = (Get-Command python -CommandType Application).Source
+          $PSNativeCommandUseErrorActionPreference = $true
+          $python = Join-Path $env:pythonLocation 'python.exe'
           $version = & $python -c "from bonit import __version__; print(__version__)"
           foreach ($tag in @('v0.2.3', 'v0.2.6')) {
             $directory = Join-Path $env:RUNNER_TEMP "bonit-upgrade-$tag"
             ./packaging/windows/verify_upgrade.ps1 -Tag $tag -Version $version -Previous "$directory\Bonit-Setup-x64.exe" `
               -Installer 'dist/installer/Bonit-Setup-x64.exe' -Python $python -Work "$directory\isolated"
           }
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          path: dist/installer/Bonit-Setup-x64.*
-          name: Bonit-Setup-x64
-          if-no-files-found: error
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          path: dist/installer/Bonit-Windows-runtime.json
-          name: Bonit-Windows-runtime
-          if-no-files-found: error
