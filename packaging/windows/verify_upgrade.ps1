@@ -81,7 +81,10 @@ Qm9uaXQgZml4dHVyZS4K
 
 Install-Bonit $previous
 $appVersion = (Get-Item $application).VersionInfo.ProductVersion
-if ("v$appVersion" -ne $Tag) { throw "Expected to seed the published $Tag installer, found $appVersion" }
+# The digest-pinned v0.2.3 executable predates the Windows version resource.
+if (($Tag -ne 'v0.2.3' -or $appVersion) -and "v$appVersion" -ne $Tag) {
+  throw "Expected to seed the published $Tag installer, found $appVersion"
+}
 $headers = @{ 'X-Bonit-Request' = 'workspace' }
 $credentials = @{ email = 'fixture@example.test'; password = 'Fixture only 123!'; setup = $true }
 $server = Start-Process $application -PassThru
