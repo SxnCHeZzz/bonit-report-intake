@@ -44,6 +44,8 @@ server.log*
 # Локальные данные, инструменты и материалы разработки
 /tests/*
 !/tests/test_stability.py
+!/tests/test_update_feed.py
+!/tests/test_update_transaction.py
 /docs/superpowers/
 /docs/*-intake-test-report.md
 /.xerjignore

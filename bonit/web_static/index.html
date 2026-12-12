@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Приём отчётности</title>
   <link rel="icon" href="/favicon.ico?v=2" type="image/vnd.microsoft.icon">
+  <script src="/theme.js"></script>
   <link rel="stylesheet" href="/app.css">
   <script src="/app.js" defer></script>
 </head>
@@ -44,39 +45,137 @@
     </form>
   </section>
   <main id="application" hidden>
-    <details id="history-progress" class="history-progress" hidden>
-      <summary id="history-summary">Загрузка писем за период</summary>
-      <div id="history-counts"></div>
-      <progress id="history-meter" max="100" aria-label="Прогресс загрузки писем за период"></progress>
-      <div class="inline-actions"><span id="history-stage"></span><button class="button quiet" id="history-cancel" type="button" hidden>Остановить загрузку</button></div>
-    </details>
+    <div class="update-banner" id="update-banner" hidden>
+      <div class="update-banner-status">
+        <p id="update-banner-message" role="status"></p>
+        <progress id="update-banner-progress" max="100" aria-label="Ход обновления" hidden></progress>
+      </div>
+      <button class="button secondary" id="update-banner-open" type="button" data-action="admin-update" hidden>Обновление</button>
+    </div>
+    <nav class="page-nav" aria-label="Разделы">
+      <a class="button secondary" id="inbox-nav" href="/">Входящие</a>
+      <a class="button secondary" id="completeness-nav" href="/completeness">Наполняемость</a>
+      <button class="button secondary theme-toggle" id="theme-toggle" type="button" aria-haspopup="dialog" aria-controls="theme-dialog">Тема</button>
+    </nav>
+    <div id="inbox-page" hidden>
     <section class="heading" aria-labelledby="page-title">
       <div><h1 id="page-title">Входящие</h1><p>Письма, вложения и документы по регионам</p></div>
       <div class="heading-actions">
         <a class="button secondary" href="/api/email-registry.csv" download>Реестр писем CSV</a>
         <a class="button secondary" href="/api/file-registry.csv" download>Реестр файлов CSV</a>
         <button class="button secondary" id="import" type="button" hidden><span aria-hidden="true">↑</span> Импорт EML</button>
-        <button class="button secondary" id="mail-history" type="button" hidden>Загрузить письма за период</button>
         <button class="button primary" id="check" type="button" hidden><span aria-hidden="true">↻</span> Проверить почту</button>
       </div>
     </section>
     <div class="metrics" id="metrics" aria-label="Сводка по входящим"></div>
-    <section class="workspace" aria-label="Обработка писем">
+    <section class="workspace" data-view="list" aria-label="Обработка писем">
       <aside class="queue" aria-label="Список писем">
         <div class="queue-header">
-          <div class="queue-title"><h2>Письма</h2><span id="queue-count" class="count"></span></div>
+          <div class="queue-title">
+            <h2>Письма</h2><span id="queue-count" class="count"></span>
+            <div class="queue-views" role="group" aria-label="Вид списка писем">
+              <button type="button" class="button quiet" data-action="queue-view" data-id="list" aria-pressed="true" aria-controls="letters">Список</button>
+              <button type="button" class="button quiet" data-action="queue-view" data-id="table" aria-pressed="false" aria-controls="letters">Таблица</button>
+            </div>
+          </div>
           <label class="search"><span aria-hidden="true">⌕</span><input id="search" type="search" placeholder="Поиск по письмам" aria-label="Поиск по письмам"></label>
           <div class="filters">
             <select id="status" aria-label="Статус письма"><option value="all">Все статусы</option><option value="action">К обработке</option><option value="cloud">Ожидают файлы</option><option value="storage_pending">Ожидают записи или раскладки</option><option value="done">Обработаны</option><option value="error">Ошибки</option></select>
             <select id="region-filter" aria-label="Регион письма"><option value="all">Все регионы</option></select>
           </div>
+          <button type="button" class="button secondary triage-button" id="show-unassigned" data-action="unassigned" aria-pressed="false" aria-controls="letters" hidden>
+            Без региона <span class="count"></span>
+          </button>
         </div>
         <div id="letters" class="letters"></div>
       </aside>
+      <div id="letter-splitter" class="letter-splitter" role="separator" aria-label="Ширина таблицы писем"
+        aria-orientation="vertical" aria-controls="letters" aria-valuemin="34" aria-valuemax="61"
+        aria-valuenow="46" tabindex="0">
+        <span aria-hidden="true">‹›</span>
+      </div>
       <section id="letter" class="letter" aria-label="Карточка письма" aria-busy="true"></section>
     </section>
+    </div>
+    <section id="completeness-page" aria-labelledby="completeness-title" hidden>
+      <div class="heading">
+        <h1 id="completeness-title">Наполняемость</h1>
+        <div class="heading-actions">
+          <label class="field">Регион<input id="completeness-search" type="search" list="completeness-region-options"
+            placeholder="Найти регион" autocomplete="off" aria-controls="completeness-regions"></label>
+          <datalist id="completeness-region-options"></datalist>
+          <label class="field">Отчётный год<select id="completeness-year"></select></label>
+        </div>
+      </div>
+      <div id="completeness-regions" class="region-tree"></div>
+      <p id="completeness-empty" class="empty" role="status" hidden></p>
+    </section>
   </main>
+  <dialog id="theme-dialog" aria-labelledby="theme-title">
+    <form method="dialog">
+      <h2 id="theme-title">Оформление</h2>
+      <fieldset class="theme-options" aria-label="Цветовая тема">
+        <label class="theme-option">
+          <input type="radio" name="theme" value="light">
+          <span class="theme-swatch" data-theme="light" aria-hidden="true"></span>
+          <span>Светлая</span>
+        </label>
+        <label class="theme-option">
+          <input type="radio" name="theme" value="graphite">
+          <span class="theme-swatch" data-theme="graphite" aria-hidden="true"></span>
+          <span>Графит</span>
+        </label>
+        <label class="theme-option">
+          <input type="radio" name="theme" value="midnight">
+          <span class="theme-swatch" data-theme="midnight" aria-hidden="true"></span>
+          <span>Полночь</span>
+        </label>
+        <label class="theme-option">
+          <input type="radio" name="theme" value="pine">
+          <span class="theme-swatch" data-theme="pine" aria-hidden="true"></span>
+          <span>Тёмная хвоя</span>
+        </label>
+        <label class="theme-option">
+          <input type="radio" name="theme" value="system">
+          <span class="theme-swatch" id="system-swatch" data-theme="light" aria-hidden="true"></span>
+          <span>Как в системе</span>
+        </label>
+      </fieldset>
+      <div class="dialog-actions"><button class="button primary" type="submit">Готово</button></div>
+    </form>
+  </dialog>
   <dialog id="dialog"><div id="dialog-content"></div></dialog>
+  <dialog id="update-dialog" aria-labelledby="update-title">
+    <div class="update-panel">
+      <div class="dialog-head">
+        <h2 id="update-title">Обновление</h2>
+        <button class="button quiet" type="button" data-action="update-close">Закрыть</button>
+      </div>
+      <p class="hint">Текущая версия <strong id="update-current-version"></strong></p>
+      <label class="field">Канал обновлений
+        <select id="update-channel" disabled>
+          <option value="stable">Стабильный</option>
+          <option value="preview">Предварительный</option>
+        </select>
+      </label>
+      <div class="update-panel-status">
+        <p id="update-status-message" role="status">Загружаем состояние обновления…</p>
+        <progress id="update-progress" max="100" aria-label="Ход обновления" hidden></progress>
+      </div>
+      <p class="file-issue" id="update-error" role="alert" hidden></p>
+      <section class="update-release" id="update-release" aria-labelledby="update-release-title" hidden>
+        <h3 id="update-release-title"></h3>
+        <p class="update-release-notes" id="update-release-notes" hidden></p>
+      <p class="hint" id="update-release-warning">Сохраните правки и дождитесь завершения загрузок. При установке сервер перезапустится.</p>
+        <p class="hint" id="update-release-trust" hidden>Подлинность сборки не подтверждена. Установка недоступна.</p>
+      </section>
+      <div class="dialog-actions update-actions">
+        <button class="button secondary" type="button" data-action="update-check">Проверить обновления</button>
+        <button class="button quiet" type="button" data-action="update-later" hidden>Позже</button>
+        <button class="button primary" type="button" data-action="update-install" hidden>Обновить</button>
+      </div>
+    </div>
+  </dialog>
   <input id="picker" type="file" hidden>
   <input id="folder-picker" type="file" webkitdirectory multiple hidden>
   <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>

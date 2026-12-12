@@ -41,6 +41,8 @@ Source: "..\..\bonit\web_static\bonit.ico"; DestDir: "{app}"; DestName: "bonit-a
 [InstallDelete]
 ; Inno Setup otherwise keeps the unused Python 3.13 runtime during an upgrade.
 Type: files; Name: "{app}\_internal\python313.dll"
+; Replace the trust key with exactly what is provided by this build.
+Type: files; Name: "{app}\_internal\bonit\update-key.pem"
 
 [Icons]
 Name: "{userprograms}\Приём отчётности"; Filename: "{app}\Bonit.exe"; WorkingDir: "{app}"; IconFilename: "{app}\bonit-app.ico"

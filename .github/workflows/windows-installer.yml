@@ -4,6 +4,11 @@ on:
   push:
     tags: ['v[0-9]*']
   workflow_dispatch:
+    inputs:
+      prerelease:
+        description: Mark the signed release as a prerelease when building a tag
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -34,7 +39,20 @@ jobs:
             -Work "$env:RUNNER_TEMP\bonit-runtime" -Native "$env:RUNNER_TEMP\bonit-native" `
             -Licenses "$env:RUNNER_TEMP\bonit-licenses"
       - name: Install Python build and application dependencies
-        run: python -m pip install PyInstaller==6.22.3 pypdf==7.2.0 xlrd==2.0.2
+        run: python -m pip install --only-binary=cryptography PyInstaller==6.22.3 pypdf==7.2.0 xlrd==2.0.2 cryptography==51.0.1 packaging==26.4
+      - name: Prepare the update verification key
+        shell: pwsh
+        env:
+          BONIT_UPDATE_PUBLIC_KEY: ${{ vars.BONIT_UPDATE_PUBLIC_KEY }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ([string]::IsNullOrWhiteSpace($env:BONIT_UPDATE_PUBLIC_KEY)) {
+            if ($env:GITHUB_REF_TYPE -eq 'tag') { throw 'Set the BONIT_UPDATE_PUBLIC_KEY repository variable before building a release tag' }
+            return
+          }
+          $key = Join-Path $env:RUNNER_TEMP 'update-key.pem'
+          Set-Content -LiteralPath $key -Value $env:BONIT_UPDATE_PUBLIC_KEY -Encoding utf8NoBOM -NoNewline
+          python -c 'from pathlib import Path; import sys; from bonit.update_feed import _load_public_key; _load_public_key(Path(sys.argv[1]))' $key
       - name: Run regressions with the updated runtime
         shell: pwsh
         run: |
@@ -49,12 +67,16 @@ jobs:
           python packaging/windows/version_info.py $version $versionFile
           $native = Join-Path $env:RUNNER_TEMP 'bonit-native'
           $licenses = Join-Path $env:RUNNER_TEMP 'bonit-licenses'
+          $updateKey = Join-Path $env:RUNNER_TEMP 'update-key.pem'
+          $updateData = @()
+          if (Test-Path -LiteralPath $updateKey) { $updateData = @('--add-data', "${updateKey}:bonit") }
           python -c "from importlib.metadata import distribution; import shutil,sys; d=distribution('xlrd'); shutil.copyfile(d.locate_file(next(p for p in d.files if p.name=='LICENSE')),sys.argv[1])" (Join-Path $licenses 'xlrd.txt')
 
           python -m PyInstaller --noconfirm --clean --onedir --windowed --name Bonit --icon bonit/web_static/bonit.ico `
             --version-file $versionFile --paths . --copy-metadata pypdf --copy-metadata xlrd `
+            --copy-metadata cryptography --copy-metadata packaging --hidden-import packaging.version `
             --add-data 'bonit/schema.sql:bonit' --add-data 'bonit/register_views.sql:bonit' --add-data 'bonit/web_static:bonit/web_static' `
-            --add-data "${native}:bonit/native" --add-data "${licenses}:licenses" `
+            --add-data "${native}:bonit/native" --add-data "${licenses}:licenses" @updateData `
             packaging/windows/start.py
 
           # Binary dependency discovery can resolve OpenSSL from another tool on PATH.
@@ -90,7 +112,8 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $setup = Start-Process 'dist\installer\Bonit-Setup-x64.exe' `
-            -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/TASKS=desktopicon') -PassThru -Wait
+            -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/NOCLOSEAPPLICATIONS', '/TASKS=desktopicon') `
+            -PassThru -Wait
           if ($setup.ExitCode -ne 0) { throw "Setup failed with exit code $($setup.ExitCode)" }
           $desktop = [Environment]::GetFolderPath('DesktopDirectory')
           $shortcut = Join-Path $desktop 'Приём отчётности.lnk'
@@ -132,6 +155,9 @@ jobs:
             libarchive = 'libarchive 3.8.11'
             pypdf = '7.2.0'
             xlrd = '2.0.2'
+            cryptography = '51.0.1'
+            packaging = '26.4'
+            ed25519 = $true
           }
           foreach ($name in $expected.Keys) {
             if ($report.$name -ne $expected[$name]) {
@@ -145,6 +171,15 @@ jobs:
             if (-not $report.libarchive_codecs.$codec) { throw "Missing installed libarchive codec $codec" }
           }
           $installDir = Split-Path $target
+          $configuredKey = Join-Path $env:RUNNER_TEMP 'update-key.pem'
+          $installedKey = Join-Path $installDir '_internal\bonit\update-key.pem'
+          if (Test-Path -LiteralPath $configuredKey) {
+            if ((Get-FileHash -LiteralPath $installedKey).Hash -ne (Get-FileHash -LiteralPath $configuredKey).Hash) {
+              throw 'The installed update verification key differs from the configured key'
+            }
+          } elseif (Test-Path -LiteralPath $installedKey) {
+            throw 'The installed application contains an unconfigured update verification key'
+          }
           $binaries = Get-ChildItem $installDir -Recurse -File | Where-Object { $_.Extension -in '.dll', '.pyd', '.exe' }
           $inventory = @($binaries | Sort-Object FullName | ForEach-Object {
             @{
@@ -205,7 +240,9 @@ jobs:
                 Start-Sleep -Seconds 1
               }
             }
-            if ($health.app -ne 'bonit-report-intake') { throw 'The installed application did not start' }
+            if ($health.app -ne 'bonit-report-intake' -or $health.version -ne $version) {
+              throw 'The expected installed application version did not start'
+            }
             foreach ($path in @('/', '/app.css', '/app.js', '/favicon.ico')) {
               $response = Invoke-WebRequest "http://127.0.0.1:18765$path" -TimeoutSec 5
               if (-not $response.Content) { throw "Missing web content at $path" }
@@ -233,16 +270,6 @@ jobs:
           } finally {
             if (-not $server.HasExited) { Stop-Process -Id $server.Id }
           }
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          path: dist/installer/Bonit-Setup-x64.*
-          name: Bonit-Setup-x64
-          if-no-files-found: error
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          path: dist/installer/Bonit-Windows-runtime.json
-          name: Bonit-Windows-runtime
-          if-no-files-found: error
       - name: Download published upgrade fixtures
         shell: pwsh
         env:
@@ -252,6 +279,7 @@ jobs:
           $fixtures = @{
             'v0.2.3' = '034afd435c39cb16f74f728a8717a5b886aa13d1b0b88e67cd7e49df6f0a402f'
             'v0.2.6' = '5314c822a03a1be1d057ab563939a75ffcc6ca76f62f48a178a9c292905d6b54'
+            'v0.2.7' = '8c604deae727b3dd5a8232a748e9cf70ad0e0d42512bf560306f3f3bba6a2d30'
           }
           foreach ($tag in $fixtures.Keys) {
             $directory = Join-Path $env:RUNNER_TEMP "bonit-upgrade-$tag"
@@ -266,8 +294,71 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           $python = Join-Path $env:pythonLocation 'python.exe'
           $version = & $python -c "from bonit import __version__; print(__version__)"
-          foreach ($tag in @('v0.2.3', 'v0.2.6')) {
+          foreach ($tag in @('v0.2.3', 'v0.2.6', 'v0.2.7')) {
             $directory = Join-Path $env:RUNNER_TEMP "bonit-upgrade-$tag"
             ./packaging/windows/verify_upgrade.ps1 -Tag $tag -Version $version -Previous "$directory\Bonit-Setup-x64.exe" `
               -Installer 'dist/installer/Bonit-Setup-x64.exe' -Python $python -Work "$directory\isolated"
           }
+      - name: Verify the installed updater and rollback
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          python packaging/windows/verify_update_transaction.py 'dist/installer/Bonit-Setup-x64.exe' `
+            (Join-Path $env:RUNNER_TEMP 'bonit-update-transaction')
+      - name: Sign release update metadata
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          BONIT_UPDATE_SIGNING_KEY: ${{ secrets.BONIT_UPDATE_SIGNING_KEY }}
+          DISPATCH_PRERELEASE: ${{ toJSON(inputs.prerelease) }}
+          TAG_PRERELEASE: ${{ vars.BONIT_RELEASE_PRERELEASE }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ([string]::IsNullOrWhiteSpace($env:BONIT_UPDATE_SIGNING_KEY)) {
+            throw 'Set the BONIT_UPDATE_SIGNING_KEY repository secret before signing a release'
+          }
+          $prerelease = if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') { $env:DISPATCH_PRERELEASE } else { $env:TAG_PRERELEASE }
+          if ($prerelease -cnotin @('true', 'false')) { throw 'Set BONIT_RELEASE_PRERELEASE to true or false for a tag push' }
+          $output = 'dist/installer'
+          $key = Join-Path $env:RUNNER_TEMP 'update-key.pem'
+          python packaging/windows/sign-update.py --installer "$output/Bonit-Setup-x64.exe" `
+            --tag $env:GITHUB_REF_NAME --prerelease $prerelease --output-dir $output --public-key $key
+          Remove-Item Env:BONIT_UPDATE_SIGNING_KEY
+          @'
+          from hashlib import file_digest
+          from pathlib import Path
+          import sys
+
+          from bonit.update_feed import INSTALLER_NAME, MANIFEST_NAME, SIGNATURE_NAME, _load_public_key, _verify_manifest
+
+          output, key = map(Path, sys.argv[1:3])
+          digest, size = _verify_manifest(_load_public_key(key), (output / MANIFEST_NAME).read_bytes(),
+                                          (output / SIGNATURE_NAME).read_bytes(), sys.argv[3], sys.argv[4] == 'true')
+          installer = output / INSTALLER_NAME
+          with installer.open('rb') as stream:
+              if installer.stat().st_size != size or file_digest(stream, 'sha256').hexdigest() != digest:
+                  raise SystemExit('The signed manifest does not describe the built installer')
+          '@ | python - $output $key $env:GITHUB_REF_NAME $prerelease
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.ref_type == 'tag'
+        with:
+          name: Bonit-Signed-Update
+          path: |
+            dist/installer/Bonit-Setup-x64.exe
+            dist/installer/Bonit-Setup-x64.exe.sha256
+            dist/installer/Bonit-Update.json
+            dist/installer/Bonit-Update.sig
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.ref_type != 'tag'
+        with:
+          name: Bonit-Setup-x64-Development
+          path: |
+            dist/installer/Bonit-Setup-x64.exe
+            dist/installer/Bonit-Setup-x64.exe.sha256
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/installer/Bonit-Windows-runtime.json
+          name: Bonit-Windows-runtime
+          if-no-files-found: error

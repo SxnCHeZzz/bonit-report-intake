@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 import traceback
+import uuid
 from contextlib import closing, contextmanager, nullcontext, suppress
 from datetime import datetime, timezone
 from http.cookies import CookieError, SimpleCookie
@@ -22,7 +23,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
 
-from . import __version__, imap, web_config, web_mail
+from . import __version__, imap, web_completeness, web_config, web_mail
 from .appendices import SIGNATURES
 from .archives import CHUNK, MAX_FILE
 from .layout import regional_candidates
@@ -32,6 +33,7 @@ from .register_export import EXPORTS, STATUS_LABELS, export_csv, publish_snapsho
 from .regions import REGIONS, region_label
 from .rules import KINDS
 from .settings import default_data, file_diagnostics, process_lock
+from .updates import UpdateManager
 from .web_accounts import SessionStore, load_accounts, make_password_hash
 from .web_credentials import mail_password
 from .web_storage import check_storage, choose_windows_folder, folder_options
@@ -39,8 +41,9 @@ from .web_registry import RegistryLocation, default_database, migrate_registry
 
 STATIC = Path(__file__).with_name('web_static')
 REPORT_FORMS = ('КРС-3', 'КРС-5', 'КРС-6', *(code for code in SIGNATURES if code not in {'КРС-8', 'КРС-9'}))
-ASSETS = {'/': ('index.html', 'text/html'), '/app.css': ('app.css', 'text/css'),
-          '/app.js': ('app.js', 'text/javascript'), '/favicon.ico': ('bonit.ico', 'image/vnd.microsoft.icon')}
+ASSETS = {'/': ('index.html', 'text/html'), '/completeness': ('index.html', 'text/html'), '/app.css': ('app.css', 'text/css'),
+          '/app.js': ('app.js', 'text/javascript'), '/theme.js': ('theme.js', 'text/javascript'),
+          '/favicon.ico': ('bonit.ico', 'image/vnd.microsoft.icon')}
 TEMPORARY_LIMIT = 2 * MAX_FILE
 UPLOAD_TEMPORARY = re.compile(r'bonit-upload-[a-z0-9_]{8}')
 CLIENT_ERRORS = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError,
@@ -52,9 +55,7 @@ CREATE TABLE IF NOT EXISTS web_letters (
     completed INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS web_link_confirmations (link_id INTEGER PRIMARY KEY REFERENCES links(id));
-CREATE TABLE IF NOT EXISTS web_mail_cursor (folder TEXT PRIMARY KEY, epoch TEXT NOT NULL, last_uid INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS web_mail_queue (folder TEXT, epoch TEXT, uid INTEGER, PRIMARY KEY(folder, epoch, uid));
-''' + web_mail.HISTORY_SCHEMA + Path(__file__).with_name('register_views.sql').read_text(encoding='utf-8')
+''' + Path(__file__).with_name('register_views.sql').read_text(encoding='utf-8')
 
 
 class StaleRevision(ValueError):
@@ -109,7 +110,8 @@ def inbox(register, operator):
 
 
 def register_csv(register, operator, kind='files'):
-    return export_csv(register.db, kind, None if operator.admin or operator.all_regions else operator.regions)
+    regions = None if operator.admin or operator.all_regions else operator.regions | {''}
+    return export_csv(register.db, kind, regions)
 
 
 def detail(register, ident):
@@ -160,7 +162,8 @@ class OperatorRegister(Register):
 
 
 class Workspace(ThreadingHTTPServer):
-    def __init__(self, port, data, storage, *, bind='127.0.0.1', accounts=None, tls=None, hosts=(), defer_setup=False):
+    def __init__(self, port, data, storage, *, bind='127.0.0.1', accounts=None, tls=None, hosts=(), defer_setup=False,
+                 update_trial=False):
         self.data = Path(data).resolve()
         self.lock = threading.RLock()
         self.stop = threading.Event()
@@ -177,7 +180,6 @@ class Workspace(ThreadingHTTPServer):
         self.mail_stage_name = 'Ожидание'
         self.mail_stage_started = ('Ожидание', time.monotonic())
         self.mail_timings = {}
-        self.history_issue = ''
         self.access = SessionStore(self.data, accounts)
         self.local_setup = bind == '127.0.0.1'
         if not self.local_setup and not (tls and hosts and not self.access.needs_setup()):
@@ -193,6 +195,9 @@ class Workspace(ThreadingHTTPServer):
         self.storage_status = ''
         self.registry = None
         self.initial_storage = storage
+        self.instance_id = uuid.uuid4().hex
+        self.update_trial = update_trial
+        self.updates = UpdateManager(self, trial=update_trial)
         try:
             super().__init__((bind, port), Handler)
             self.hosts = {f'{host}:{self.server_port}' for host in (hosts or (bind, 'localhost'))}
@@ -211,14 +216,22 @@ class Workspace(ThreadingHTTPServer):
             if self.registry is not None:
                 return
             self.registry = RegistryLocation(self.data, self.initial_storage, SCHEMA)
-            self.cleanup_uploads()
+            if not self.update_trial:
+                self.cleanup_uploads()
             with self.register() as register, register.db:
+                self.mail_status = self.mail_connection_state(web_mail.profile_settings(register))
                 register.db.execute("""UPDATE files SET kind='Служебный файл', evidence='Служебные настройки Бонмилк'
                     WHERE source='extracted' AND lower(name)='bonmilk.ini' AND kind='' AND review='pending'""")
+            if not self.update_trial:
+                self.start_background()
+
+    def start_background(self):
+        if self.worker is None:
             self.worker = threading.Thread(target=self.mail_loop, daemon=True)
             self.worker.start()
             self.maintenance = threading.Thread(target=self.maintenance_loop, daemon=True)
             self.maintenance.start()
+            self.updates.start()
 
     @property
     def storage(self):
@@ -280,99 +293,83 @@ class Workspace(ThreadingHTTPServer):
             self.mail_stage_started = (stage, now)
         self.mail_stage_name = stage
 
+    def mail_connection_state(self, profile):
+        if not (profile['login'] and (self.secret or profile.get('mail_saved'))):
+            return {'state': 'idle', 'message': 'Подключите почту для приёма писем.'}
+        if not profile['folder']:
+            return {'state': 'choose-folder', 'message': 'Выберите папку почты.'}
+        return {'state': 'ready', 'message': 'Нажмите «Проверить почту», чтобы проверить папку.'}
+
+    def request_mail_check(self, profile):
+        if self.mail_busy:
+            return
+        status = self.mail_connection_state(profile)
+        if status['state'] != 'ready':
+            raise ValueError(status['message'])
+        self.mail_cancel.clear()
+        self.mail_busy = True
+        self.mail_status = {'state': 'running', 'message': 'Проверяем письма в выбранной папке…'}
+        self.wake.set()
+
     def mail_loop(self):
-        while not self.stop.is_set():
-            self.wake.clear()
-            delay = 20
+        while True:
+            self.wake.wait()
+            with self.lock:
+                self.wake.clear()
+                if self.stop.is_set():
+                    return
+                revision = self.mail_revision
+            status = {'state': 'error', 'message': 'Не удалось проверить почту. Повторите вручную.'}
             try:
-                delay = self.mail_iteration()
-            except (OSError, sqlite3.Error, ValueError, RuntimeError) as error:
-                log_application_error('Загрузка почты приостановлена', error)
-                self.mail_status = {'state': 'error', 'message': 'Не удалось обработать почту. Повторим проверку.'}
-                self.mail_stage('Ожидание повторной попытки')
+                status = self.mail_iteration()
+            except imap.IMAPFailure as error:
+                status = {'state': 'error', 'message': str(error), 'category': error.kind, 'stage': error.stage}
+            except ValueError as error:
+                status = {'state': 'error', 'message': str(error)}
+            except (OSError, sqlite3.Error, RuntimeError) as error:
+                log_application_error('Не удалось проверить почту', error)
             finally:
                 with self.lock:
+                    if self.mail_revision == revision and not self.mail_cancel.is_set():
+                        self.mail_status = status
                     self.mail_busy = False
-            if not self.stop.is_set():
-                self.wake.wait(delay)
+                    self.mail_stage('Ожидание ручной проверки')
 
     def mail_iteration(self):
         with self.lock, self.register() as register:
             profile = web_mail.profile_settings(register)
-            history = web_mail.history_status(register.db)
             storage = self.storage
             options = {'database': self.registry.database, 'expected_identity': self.registry.identity,
                        'regional_storage': True, 'local_database': self.registry.local,
                        'storage_guard': self.registry.guard_storage}
-            revision = self.mail_revision
             secret = self.secret
-        if profile['login'] and not secret:
-            secret = self.saved_mail_secret(profile)
-        with self.lock:
-            if self.stop.is_set() or self.mail_revision != revision:
-                return 0
-            if not (profile['login'] and secret and profile['folder']):
-                self.mail_status = ({'state': 'choose-folder', 'message': 'Выберите папку почты.'}
-                                    if profile['login'] and secret else
-                                    {'state': 'idle', 'message': 'Подключите почту для приёма новых писем.'})
-                self.mail_stage('Ожидание подключения почты')
-                return None
-            self.mail_cancel.clear()
-            self.mail_busy = True
-            self.mail_status = {'state': 'running', 'message': 'Проверяем новые письма…'}
+        secret = secret or self.saved_mail_secret(profile)
+        if not secret:
+            return {'state': 'idle', 'message': 'Подключите почту заново. Пароль IMAP недоступен.'}
+        if self.mail_cancel.is_set():
+            return self.mail_status
         profile['period'] = profile['period'] or web_mail.previous_year()
-        arguments = (profile, secret, self.data, storage, self.lock, self.mail_cancel)
-        options.update(import_lock=self.import_lock, stage=self.mail_stage, limit=web_mail.BATCH)
-        try:
-            count, issues = web_mail.synchronize(*arguments, **{**options,
-                'stage': lambda stage: self.mail_stage('Новые письма · ' + stage)})
-            self.mail_status = {'state': 'error' if issues else 'done',
-                                'message': f'Получено новых писем: {count}', 'issues': issues[:10]}
-        except imap.IMAPFailure as error:
-            self.mail_status = {'state': 'error', 'message': str(error), 'category': error.kind, 'stage': error.stage}
-            self.mail_stage('Ожидание подключения')
-            return 15
-        if not history or history['state'] not in {'search', 'run'}:
-            self.mail_stage('Ожидание')
-            return profile['minutes'] * 60 if profile['minutes'] else None
-        dates = web_mail.history_period(history['first'], history['last'])
-        try:
-            _, issues = web_mail.synchronize(*arguments, history=dates, job=history['state'], **options)
-        except imap.IMAPFailure as error:
-            issues = [str(error)]
-        if self.stop.is_set() or self.mail_cancel.is_set():
-            return 0
-        with self.lock, self.register() as register:
-            status = web_mail.history_status(register.db)
-            if history['state'] == 'search':
-                state = 'search' if issues else 'run'
-            else:
-                state = 'run' if status['remaining'] else 'done'
-            with register.db:
-                register.db.execute('UPDATE web_history SET state=?,finished=? WHERE id=1',
-                                    (state, int(time.time()) if state == 'done' else None))
-        if state == 'done':
-            self.mail_stage('Загрузка завершена')
-            return profile['minutes'] * 60 if profile['minutes'] else None
-        stalled = bool(issues and (history['state'] == 'search' or status['remaining'] == history['remaining']))
-        self.history_issue = issues[0] if stalled else ''
-        self.mail_stage('Ожидание повторной попытки' if stalled else 'Проверка новых писем перед следующей партией')
-        return 15 if stalled else 0.1
-
+        result = web_mail.synchronize(profile, secret, self.data, storage, self.lock, self.mail_cancel,
+                                      import_lock=self.import_lock, stage=self.mail_stage, **options)
+        return {'state': 'error' if result.issues else 'done',
+                'message': f'Новых писем: {result.imported}. Уже в реестре: {result.skipped}.',
+                'issues': result.issues[:10]}
 
     def maintenance_loop(self):
         while not self.stop.is_set():
             try:
-                with self.import_lock, self.lock, self.register() as register:
-                    self.cleanup_uploads()
-                    register.recover_web()
-                    self.storage_status = ''
-                    today = datetime.now(timezone.utc).date().isoformat()
-                    day = register.db.execute("SELECT value FROM metadata WHERE key='snapshot_day'").fetchone()
-                    if (not day or day[0] != today) and register.db.execute('SELECT 1 FROM emails LIMIT 1').fetchone():
-                        publish_snapshot(register)
-                        with register.db:
-                            register.db.execute("INSERT OR REPLACE INTO metadata VALUES ('snapshot_day',?)", (today,))
+                with self.import_lock, self.lock:
+                    if not self.updates.maintenance:
+                        with self.register() as register:
+                            self.cleanup_uploads()
+                            register.recover_web()
+                            self.storage_status = ''
+                            today = datetime.now(timezone.utc).date().isoformat()
+                            day = register.db.execute("SELECT value FROM metadata WHERE key='snapshot_day'").fetchone()
+                            if (not day or day[0] != today) and register.db.execute('SELECT 1 FROM emails LIMIT 1').fetchone():
+                                publish_snapshot(register)
+                                with register.db:
+                                    register.db.execute("INSERT OR REPLACE INTO metadata VALUES ('snapshot_day',?)", (today,))
             except (OSError, ValueError, sqlite3.Error) as error:
                 self.storage_status = str(error)
             self.stop.wait(15)
@@ -382,6 +379,7 @@ class Workspace(ThreadingHTTPServer):
         self.mail_cancel.set()
         self.wake.set()
         super().server_close()
+        self.updates.close()
         if self.worker is not None:
             self.worker.join()
         if self.maintenance is not None:
@@ -398,6 +396,14 @@ class Workspace(ThreadingHTTPServer):
 
 class Handler(BaseHTTPRequestHandler):
     timeout = 45
+
+    def handle(self):
+        try:
+            super().handle()
+        except CLIENT_ERRORS:
+            pass
+        except ssl.SSLError as error:
+            LOG.debug('Ошибка TLS в соединении с клиентом: %s', error)
 
     def log_message(self, fmt, *args):
         pass
@@ -445,7 +451,14 @@ class Handler(BaseHTTPRequestHandler):
             if self.operator is None and not public:
                 self.json({'error': 'Войдите под своей учётной записью'}, 401)
                 return
-            action(path)
+            if self.command == 'GET' and path in {'/api/session', '/api/update-status'}:
+                action(path)
+                return
+            with self.server.updates.request() as admitted:
+                if admitted:
+                    action(path)
+                else:
+                    self.json({'error': 'Сервер обновляется. Текущие операции завершаются.'}, 503)
         except PermissionError as error:
             self.json({'error': str(error)}, 403)
         except LookupError as error:
@@ -537,7 +550,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def get(self, path):
         if path == '/api/health':
-            self.json({'app': 'bonit-report-intake', 'version': __version__})
+            self.json({'app': 'bonit-report-intake', 'version': __version__,
+                       'maintenance': self.server.updates.maintenance, 'instance_id': self.server.instance_id})
             return
         if path in ASSETS:
             name, mime = ASSETS[path]
@@ -545,7 +559,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == '/api/session':
             self.json({'user': self.operator.name if self.operator else None, 'version': __version__,
+                       'instance_id': self.server.instance_id,
                        'setup': self.operator is None and self.server.local_setup and self.server.access.needs_setup()})
+            return
+        if path == '/api/update-status':
+            self.json(self.server.updates.status(self.operator.admin))
             return
         if path in {'/api/admin/users', '/api/admin/network', '/api/admin/diagnostics'}:
             self.require_admin()
@@ -560,16 +578,6 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.json({'mail': self.server.mail_status, 'storage': self.server.storage_status,
                            'timings': dict(self.server.mail_timings)})
-            return
-        if path == '/api/mail-progress':
-            with self.server.lock, self.server.register() as register:
-                progress = web_mail.history_status(register.db)
-            if progress:
-                progress['stage'] = 'Загрузка завершена' if progress['state'] == 'done' else self.server.mail_stage_name
-                if self.operator.admin and self.server.history_issue and progress['state'] in {'search', 'run'}:
-                    progress['stage'] = self.server.history_issue
-                progress['elapsed'] = max(0, (progress['finished'] or int(time.time())) - progress['started'])
-            self.json(progress)
             return
         if path == '/api/mail-status':
             info = {**self.server.mail_status, 'storage_issue': self.server.storage_status}
@@ -599,15 +607,22 @@ class Handler(BaseHTTPRequestHandler):
         with self.server.lock, self.server.register(self.operator) as register:
             if path == '/api/inbox':
                 response = inbox(register, self.operator)
+            elif path == '/api/completeness':
+                response = {'periods': web_completeness.periods(register.db, self.operator, web_mail.previous_year())}
+            elif match := re.fullmatch(r'/api/completeness/(20[0-9]{2})/([0-9]{2,3})', path):
+                period, region = match.groups()
+                if region not in REGIONS or not self.operator.sees(region):
+                    raise LookupError('Регион не найден')
+                response = web_completeness.region_files(register.db, region, period)
             elif path == '/api/catalog':
                 response = {'kinds': KINDS, 'report_forms': REPORT_FORMS,
                             'regions': {code: name for code, name in REGIONS.items()
-                            if self.operator.sees(code)}, 'admin': self.operator.admin,
+                            if self.operator.sees(code)}, 'admin': self.operator.admin, 'can_triage': self.operator.sees(''),
                             'default_period': web_mail.previous_year()}
             elif path == '/api/settings':
                 self.require_admin()
                 profile = web_mail.profile_settings(register)
-                response = {key: profile.get(key, '') for key in ('folder', 'folder_key', 'descendants', 'minutes', 'period')}
+                response = {key: profile.get(key, '') for key in ('folder', 'folder_key', 'descendants', 'period')}
                 response.update(default_period=web_mail.previous_year(), storage=str(register.storage),
                                 native_folder_picker=self.native_folder_picker(),
                                 storage_error=register.storage_error, database=str(self.server.registry.database.parent),
@@ -733,6 +748,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path.startswith('/api/admin/'):
             self.require_admin()
+            if path.startswith('/api/admin/update/'):
+                self.update_action(path, data)
+                return
             self.admin_action(path, data)
             return
         if path == '/api/logout':
@@ -759,12 +777,8 @@ class Handler(BaseHTTPRequestHandler):
         guard = self.server.import_lock if path.endswith('/file') and data.get('operation') == 'retry' else nullcontext()
         with guard, self.server.lock, self.server.register(self.operator) as register:
             if path == '/api/mail-check':
-                if self.server.mail_status['state'] != 'running':
-                    self.server.wake.set()
+                self.server.request_mail_check(web_mail.profile_settings(register))
                 response = {'ok': True}
-            elif path == '/api/mail-history':
-                self.require_admin()
-                response = self.load_mail_history(register, data)
             elif path == '/api/mail-disconnect':
                 self.require_admin()
                 response = self.disconnect_mail(register)
@@ -780,6 +794,12 @@ class Handler(BaseHTTPRequestHandler):
             elif path == '/api/registry-backup':
                 self.require_admin()
                 response = {'name': 'Резервные копии/' + publish_snapshot(register)}
+            elif match := re.fullmatch(r'/api/completeness/(20[0-9]{2})/([0-9]{2,3})', path):
+                period, region = match.groups()
+                if region not in REGIONS or not self.operator.sees(region):
+                    raise LookupError('Регион не найден')
+                response = web_completeness.set_online_receipt(
+                    register.db, region, period, data.get('form_code'), data.get('received'))
             elif match := re.fullmatch(r'/api/letters/([a-f0-9]{32})/(region|information|complete|link|file|batch)', path):
                 self.require_letter(register, match[1])
                 response = self.update(register, match[1], match[2], data)
@@ -801,6 +821,8 @@ class Handler(BaseHTTPRequestHandler):
             self.json({'selected': choose_windows_folder('', certificate=True)})
         elif path == '/api/admin/restart':
             with self.server.lock:
+                if self.server.updates.installing:
+                    raise ValueError('Дождитесь завершения обновления приложения.')
                 if not self.server.can_restart or not (self.server.data / web_config.PENDING).is_file():
                     raise ValueError('Нет сохранённых параметров для перезапуска из приложения')
                 if self.server.restart_requested:
@@ -822,13 +844,26 @@ class Handler(BaseHTTPRequestHandler):
             with self.server.lock, self.server.register() as register:
                 report = check_storage(data.get('path'), register.identity)
             self.json(report)
-        elif path == '/api/admin/history-cancel':
-            with self.server.lock, self.server.register() as register, register.db:
-                self.server.mail_cancel.set()
-                register.db.execute("UPDATE web_history SET state='cancelled',finished=? WHERE state IN ('search','run')", (int(time.time()),))
-            self.json({'ok': True})
         else:
             raise LookupError('Действие не найдено')
+
+    def update_action(self, path, data):
+        manager = self.server.updates
+        with self.server.login_lock:
+            actor = self.server.access.operator(self.token)
+            if actor is None or not actor.admin:
+                raise PermissionError('Войдите под действующей учётной записью администратора')
+            if path == '/api/admin/update/check':
+                manager.check()
+            elif path == '/api/admin/update/channel':
+                manager.select_channel(data.get('channel'))
+            elif path == '/api/admin/update/later':
+                manager.later(data.get('version'))
+            elif path == '/api/admin/update/install':
+                manager.install(data.get('version'))
+            else:
+                raise LookupError('Действие не найдено')
+        self.json(manager.status(True))
 
     def region_choices(self, register):
         if register.storage_problem():
@@ -841,22 +876,6 @@ class Handler(BaseHTTPRequestHandler):
             if candidates:
                 result.append({'region': region, 'name': region_label(region), 'folders': candidates})
         return result
-
-    def load_mail_history(self, register, data):
-        history = web_mail.history_period(data.get('start'), data.get('end'))
-        current = web_mail.history_status(register.db)
-        if current and current['state'] in {'search', 'run'}:
-            raise ValueError('Загрузка за период уже выполняется или ожидает подключения.')
-        profile = web_mail.profile_settings(register)
-        if not profile['login'] or not (self.server.secret or self.server.saved_mail_secret(profile)):
-            raise ValueError('Подключите почту для загрузки писем за период.')
-        if not profile['folder']:
-            raise ValueError('Выберите папку почты в настройках.')
-        web_mail.start_history(register.db, history, int(time.time()))
-        self.server.history_issue = ''
-        self.server.mail_stage('Поиск писем за период')
-        self.server.wake.set()
-        return {'ok': True}
 
     def upload(self, ident, link):
         if not ident:
@@ -939,24 +958,21 @@ class Handler(BaseHTTPRequestHandler):
         profile['folder'] = str(data.get('folder', profile['folder'])).strip()
         folder_key = str(data.get('folder_key', profile.get('folder_key', '')))
         profile['period'] = str(data.get('period') or profile['period'] or web_mail.previous_year()).strip()
-        profile['minutes'] = int(data.get('minutes', profile['minutes']))
+        profile['minutes'] = 0
         profile['descendants'] = bool(data.get('descendants', profile['descendants']))
-        if not 0 <= profile['minutes'] <= 1440:
-            raise ValueError('Проверьте частоту проверки почты')
         if not re.fullmatch(r'20[0-9]{2}', profile['period']):
             raise ValueError('Выберите отчётный год')
         if len(profile['folder']) > 1024 or (folder_key and not re.fullmatch(r'(?:[a-f0-9]{2}){1,1024}', folder_key)):
             raise ValueError('Выберите папку в списке почты')
-        history = web_mail.history_status(register.db)
-        if self.server.mail_busy or self.server.uploading_letters or history and history['state'] in {'search', 'run'}:
-            raise ValueError('Остановите загрузку за период или дождитесь её окончания перед изменением настроек')
+        if self.server.mail_busy or self.server.uploading_letters:
+            raise ValueError('Дождитесь окончания проверки почты или загрузки файлов перед изменением настроек')
         storage = str(data.get('storage', register.storage)).strip()
         if not storage or not Path(storage).expanduser().is_absolute():
             raise ValueError('Укажите абсолютный путь к папке на сервере')
         directory = str(data.get('database', self.server.registry.database.parent)).strip()
         self.server.registry.configure(register, profile, storage, directory, folder_key)
         self.server.mail_revision += 1
-        self.server.wake.set()
+        self.server.mail_status = self.server.mail_connection_state(profile)
         return {'storage_error': register.storage_error if self.server.storage == register.storage else ''}
 
     def connect_mail(self, data):
@@ -978,10 +994,8 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError('Введите пароль приложения для IMAP')
         web_mail.list_folders(profile, secret)
         with self.server.lock, self.server.register(self.operator) as register:
-            history = web_mail.history_status(register.db)
-            if (self.server.mail_busy or revision != self.server.mail_revision
-                    or (not same_account and history and history['state'] in {'search', 'run'})):
-                raise ValueError('Завершите или остановите загрузку за период перед сменой почты.')
+            if self.server.mail_busy or revision != self.server.mail_revision:
+                raise ValueError('Дождитесь окончания проверки почты или обновите настройки подключения.')
             if not same_account:
                 profile['folder'] = ''
                 profile.pop('folder_key', None)
@@ -999,7 +1013,7 @@ class Handler(BaseHTTPRequestHandler):
             register.save_profile(profile, register.storage, folder_key=profile.get('folder_key', ''))
             self.server.secret = secret
             self.server.mail_revision += 1
-            self.server.wake.set()
+            self.server.mail_status = self.server.mail_connection_state(profile)
         return {'needs_folder': not profile['folder'], 'mail_saved': bool(profile.get('mail_saved'))}
 
     def disconnect_mail(self, register):
@@ -1013,12 +1027,9 @@ class Handler(BaseHTTPRequestHandler):
         profile.pop('mail_saved', None)
         register.save_profile(profile, register.storage, folder_key=profile.get('folder_key', ''))
         self.server.secret = ''
-        with register.db:
-            register.db.execute("UPDATE web_history SET state='cancelled',finished=? WHERE state IN ('search','run')", (int(time.time()),))
         self.server.mail_cancel.set()
         self.server.mail_revision += 1
         self.server.mail_status = {'state': 'idle', 'message': 'Почта отключена.'}
-        self.server.wake.set()
         return {'ok': True}
 
     def complete_letter(self, register, letter):
@@ -1072,7 +1083,7 @@ class Handler(BaseHTTPRequestHandler):
             raise StaleRevision('Письмо изменилось. Откройте актуальную карточку и повторите действие.')
         if action == 'region':
             region = str(data.get('region', ''))
-            if not self.operator.sees(region):
+            if not self.operator.can_assign_region(region):
                 raise PermissionError('Выберите один из закреплённых за вами регионов')
             if data.get('previous') != [letter['region'], letter['period']]:
                 raise ValueError('Регион или год уже изменили. Загрузите актуальную карточку письма.')

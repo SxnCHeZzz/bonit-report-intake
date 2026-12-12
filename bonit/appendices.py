@@ -16,6 +16,7 @@ from .rules import (
 )
 
 EXTENSIONS = TABULAR
+EXCEL = {'.xlsx', '.xlsm', '.xls'}
 CAP = 24 * 1024**2
 SCAN_BYTES = 96 * 1024**2
 INTERNAL_NUMBER = re.compile(r'^приложение\s*№?\s*(\d{1,2}(?:[.,]\d)?)(?![\d.])(?:\s*\(|\s*$)')
@@ -85,6 +86,7 @@ class FileType:
     qualifier: str = ''
     direction: str = ''
     evidence: str = ''
+    sheets: tuple[tuple[str, str], ...] = ()
 
 
 class Spreadsheet:
@@ -209,49 +211,60 @@ def sheet_labels(title, rows, codes):
     return labels
 
 
-def workbook_types(path, documents, labels):
-    confirmed, disputed = set(), False
-    for title, grid in Spreadsheet(path).sheets():
-        rows = [[clean(value) for value in row.values()] for row in grid[:24]]
+def xls_rows(path):
+    if path.stat().st_size > CAP:
+        raise ValueError('Превышен лимит анализа XLS')
+    try:
+        import xlrd
+    except ImportError:
+        return
+    try:
+        workbook = xlrd.open_workbook(str(path), on_demand=True)
+        try:
+            if workbook.nsheets > 160:
+                raise ValueError('Неподдерживаемое количество листов Excel')
+            for index in range(workbook.nsheets):
+                sheet = workbook.sheet_by_index(index)
+                if sheet.visibility == 0:
+                    yield sheet.name, [[clean(value) for value in sheet.row_values(row, end_colx=64)]
+                                       for row in range(min(24, sheet.nrows))]
+                workbook.unload_sheet(index)
+        finally:
+            workbook.release_resources()
+    except xlrd.biffh.XLRDError as error:
+        raise ValueError('Не удалось прочитать заголовки XLS') from error
+
+
+def workbook_types(path, extension, documents, labels):
+    rows_by_sheet = (xls_rows(path) if extension == '.xls' else
+                     ((title, [[clean(value) for value in row.values()] for row in grid[:24]])
+                      for title, grid in Spreadsheet(path).sheets()))
+    confirmed, disputed, sheets = set(), False, []
+    for title, rows in rows_by_sheet:
+        if any('опись приложений к бонитировке' in value for row in rows[:4] for value in row):
+            continue
         documents.update(document_types(rows))
         found = sheet_type(rows)
         if not found:
             continue
         identifiers = sheet_labels(title, rows, found)
         labels.update(identifiers)
-        disputed |= len(found) > 1 or bool(identifiers - found)
+        conflict = len(found) > 1 or bool(identifiers - found)
+        disputed |= conflict
         confirmed.update(found)
-    return confirmed, disputed
+        if not conflict:
+            sheets.append((next(iter(found)), title))
+    return confirmed, disputed, tuple(sheets)
 
 
-def xls_types(path, documents, labels):
-    if path.stat().st_size > CAP:
-        raise ValueError('Превышен лимит анализа XLS')
+CONTENT_ERRORS = (OSError, ValueError, KeyError, IndexError, ET.ParseError, BadZipFile, RuntimeError)
+
+
+def workbook_appendices(path, extension):
     try:
-        import xlrd
-    except ImportError:
-        return set(), False
-    try:
-        workbook = xlrd.open_workbook(str(path), on_demand=True)
-        try:
-            confirmed, disputed = set(), False
-            for index in range(min(16, workbook.nsheets)):
-                sheet = workbook.sheet_by_index(index)
-                rows = [[clean(value) for value in sheet.row_values(row, end_colx=64)]
-                        for row in range(min(24, sheet.nrows))]
-                documents.update(document_types(rows))
-                codes = sheet_type(rows)
-                if codes:
-                    identifiers = sheet_labels(sheet.name, rows, codes)
-                    labels.update(identifiers)
-                    disputed |= len(codes) > 1 or bool(identifiers - codes)
-                    confirmed.update(codes)
-                workbook.unload_sheet(index)
-            return confirmed, disputed
-        finally:
-            workbook.release_resources()
-    except xlrd.biffh.XLRDError as error:
-        raise ValueError('Не удалось прочитать заголовки XLS') from error
+        return workbook_types(Path(path), extension, set(), set())[2]
+    except CONTENT_ERRORS:
+        return ()
 
 
 def csv_types(path, documents, labels):
@@ -320,35 +333,44 @@ def classify_content(path, name, relative_name, extension):
     named_result = FileType(current, qualifier, direction, evidence)
     documents, labels = set(), set()
     local_conflict = False
+    sheets = ()
     try:
-        if extension in {'.xlsx', '.xlsm'}:
-            codes, local_conflict = workbook_types(path, documents, labels)
-        elif extension == '.xls':
-            codes, local_conflict = xls_types(path, documents, labels)
+        if extension in EXCEL:
+            codes, local_conflict, sheets = workbook_types(path, extension, documents, labels)
         elif extension == '.csv':
             codes = csv_types(path, documents, labels)
             local_conflict = len(codes) > 1
         else:
             codes = pdf_types(path, documents, labels)
-    except (OSError, ValueError, KeyError, IndexError, ET.ParseError, BadZipFile, RuntimeError):
+    except CONTENT_ERRORS:
         if hints or package_hint:
             return FileType(direction=direction, evidence=f'{evidence}; Не удалось завершить анализ содержимого файла')
         return named_result if conflict_form or conflict_kind or conflict_direction else None
     if not codes and not documents:
         return named_result if hints or conflict_form or conflict_kind or conflict_direction else None
 
-    conflict_form |= local_conflict or bool(codes and (named | labels) - codes)
+    verified_codes = {code for code, _ in sheets}
+    partial_workbook = local_conflict and len(verified_codes) > 1
+    if partial_workbook:
+        # A conflicting sheet cannot invalidate other, independently identified sheets.
+        codes = verified_codes
+        labels.intersection_update(codes)
+    conflict_form |= (local_conflict and not partial_workbook) or bool(codes and (named | labels) - codes)
+    package = len(codes) > 1
     directions = set(filter(None, map(form_direction, codes | labels)))
-    if direction:
-        directions.add(direction)
-    conflict_direction |= len(directions) > 1
-    direction = next(iter(directions)) if len(directions) == 1 and not conflict_direction else ''
+    if package and sheets and not conflict_form and not conflict_direction and len(directions) > 1:
+        # A workbook may legitimately contain separate sheets for both directions.
+        direction = ''
+    else:
+        if direction:
+            directions.add(direction)
+        conflict_direction |= len(directions) > 1
+        direction = next(iter(directions)) if len(directions) == 1 and not conflict_direction else ''
     if conflict_form:
         evidence = f'{CONFLICTING_FORM}; {CONFLICTING_DIRECTION}' if conflict_direction else CONFLICTING_FORM
-        return FileType(direction=direction, evidence=evidence)
+        return FileType(direction=direction, evidence=evidence, sheets=sheets)
 
     form_kinds = {form_kind(code) for code in codes}
-    package = len(codes) > 1
     kinds = documents | ({current} if current else set())
     if codes and current == 'Приложение' and not named and not qualifier:
         # A bare generic name doesn't distinguish an inventory from other appendices.
@@ -366,6 +388,8 @@ def classify_content(path, name, relative_name, extension):
         details.append('Заголовки, имя или исходная папка указывают на разные типы')
     if conflict_direction:
         details.append(CONFLICTING_DIRECTION)
+    if partial_workbook:
+        details.append('Есть листы с неподтверждённым номером формы')
     if conflict_kind or package:
         qualifier = ''
     elif codes and kind == 'Приложение':
@@ -377,4 +401,4 @@ def classify_content(path, name, relative_name, extension):
             details.append(f'Заголовки и колонки соответствуют типу {next(iter(codes))}')
         else:
             details.append('Заголовок и колонки подтверждают тип документа')
-    return FileType(kind, qualifier, direction, '; '.join(details))
+    return FileType(kind, qualifier, direction, '; '.join(details), sheets)

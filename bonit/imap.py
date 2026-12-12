@@ -257,9 +257,9 @@ def select_epoch(client, folder):
 def snapshot(client, folder):
     epoch = select_epoch(client, folder)
     status, result = client.uid('SEARCH', None, 'ALL')
-    if status != 'OK':
+    if status != 'OK' or not result or (result[0] is not None and not isinstance(result[0], bytes)):
         raise RuntimeError('Не удалось получить список писем')
-    return epoch, (result[0] or b'').decode().split()
+    return epoch, (result[0] or b'').decode('ascii').split()
 
 
 def matches_uid(metadata, uid):

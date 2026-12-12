@@ -37,6 +37,9 @@ class Operator:
     all_regions: bool = False
 
     def sees(self, region):
+        return region == '' or self.can_assign_region(region)
+
+    def can_assign_region(self, region):
         return self.admin or self.all_regions or region in self.regions
 
 

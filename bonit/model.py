@@ -15,7 +15,7 @@ from contextlib import closing, suppress
 from datetime import datetime
 from pathlib import Path
 
-from .appendices import EXTENSIONS as CONTENT_EXTENSIONS, classify_content
+from .appendices import CAP as WORKBOOK_LIMIT, EXCEL, EXTENSIONS as CONTENT_EXTENSIONS, classify_content, workbook_appendices
 from .archives import ARCHIVES, CHUNK, MAX_DEPTH, MAX_FILE, ArchiveError, Budget, archive_entries, checked_path
 from .filenames import display_name
 from .layout import (WINDOWS_FORBIDDEN, LayoutConflict, direction_folder, extended_windows_path,
@@ -31,6 +31,9 @@ from .rules import (CONFLICTING_DIRECTION, CONFLICTING_FORM, KINDS, REQUIRED, cl
 
 MAX_EMAIL = 80 * 1024**2
 STAGE_LIMIT = 40 * 1024**3
+UNINDEXED_WORKBOOK = """x.file_id IS NULL AND f.file_format IN ('.xlsx', '.xlsm', '.xls')
+    AND f.state='stored' AND f.form_code='' AND f.kind IN ('', 'Приложение', 'Комплект приложений')
+    AND f.review IN ('accepted', 'pending') AND f.source<>'original' AND f.archive_state=''"""
 UPLOAD_DEPTH = 20
 UPLOAD_PATH_LIMIT = 2048
 MARKER = '.bonit-storage'
@@ -421,6 +424,8 @@ class Register:
                 return False
         result = classify_content(path, row['name'], row['relative_name'], row['file_format'])
         with self.db:
+            if row['file_format'] in EXCEL:
+                self.store_workbook_forms(row['id'], result.sheets if result else ())
             if result:
                 if self.regional_storage and result.direction != row['direction']:
                     self.queue_layout(row['email_id'])
@@ -433,6 +438,25 @@ class Register:
             else:
                 self.db.execute('UPDATE files SET content_checked=1 WHERE id=?', (row['id'],))
         return bool(result)
+
+    def store_workbook_forms(self, file_id, sheets):
+        self.db.execute('INSERT OR REPLACE INTO file_workbook_forms(file_id,sheets) VALUES (?,?)',
+                        (file_id, json.dumps(sheets, ensure_ascii=False)))
+
+    def index_existing_workbook(self):
+        row = self.db.execute(f"""SELECT f.* FROM files f
+            LEFT JOIN file_workbook_forms x ON x.file_id=f.id
+            WHERE {UNINDEXED_WORKBOOK} AND f.size<=? ORDER BY f.rowid LIMIT 1""", (WORKBOOK_LIMIT,)).fetchone()
+        if row is None:
+            return
+        self.verify_storage()
+        sheets = ()
+        with suppress(OSError, ValueError):
+            path = self.file_path(row)
+            if path.is_file() and not path.is_symlink() and path.stat().st_size == row['size'] and digest(path) == row['sha256']:
+                sheets = workbook_appendices(path, row['file_format'])
+        with self.db:
+            self.store_workbook_forms(row['id'], sheets)
 
     def publish(self, ident, allow_conflict=False):
         row = self.file(ident)
@@ -713,7 +737,7 @@ class Register:
             return next((row[0] for row in queued if row[0]), '')
         return 'Импорт прерван. Если оригинал не восстановится, повторите получение письма или импорт EML.'
 
-    def ingest(self, raw, origin, region='', received='', period='', *, progress=None):
+    def ingest(self, raw, origin, region='', received='', period='', *, progress=None, deduplicate=False):
         report = progress or (lambda _: None)
         if len(raw) > MAX_EMAIL:
             raise ValueError('Письмо превышает установленный лимит')
@@ -723,7 +747,10 @@ class Register:
         if existing is None:
             existing = self.db.execute('SELECT * FROM emails WHERE origin=?', (origin,)).fetchone()
         channel = origin.partition(':')[0]
-        if existing is None and channel in {'imap', 'eml'}:
+        if existing is None and deduplicate:
+            existing = self.db.execute('SELECT * FROM emails WHERE raw_hash=? ORDER BY parsed DESC,rowid LIMIT 1',
+                                       (raw_hash,)).fetchone()
+        elif existing is None and channel in {'imap', 'eml'}:
             other = 'eml:%' if channel == 'imap' else 'imap:%'
             matches = self.db.execute('SELECT * FROM emails WHERE raw_hash=? LIMIT 2', (raw_hash,)).fetchall()
             if len(matches) == 1 and self.db.execute(
@@ -987,6 +1014,7 @@ class Register:
               ORDER BY publish_attempt,rowid LIMIT 40""").fetchall():
             self.publish(row['id'])
         self.prune_verified_stage()
+        self.index_existing_workbook()
 
     def prune_orphan_stage(self):
         candidates = [path for path in self.stage.iterdir()
@@ -1238,7 +1266,8 @@ class Register:
 
     def known_origins(self, prefix):
         return {row['origin'] for row in self.db.execute(
-            "SELECT origin FROM emails WHERE origin LIKE ? AND parsed=1", (prefix + '%',))}
+            """SELECT s.origin FROM email_sources s JOIN emails e ON e.id=s.email_id
+               WHERE s.origin>=? AND s.origin<? AND e.parsed=1""", (prefix, prefix + '\U0010ffff'))}
 
     def inbox(self):
         web = self.db.execute("SELECT 1 FROM sqlite_master WHERE type='view' AND name='email_registry'").fetchone()

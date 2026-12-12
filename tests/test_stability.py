@@ -30,6 +30,7 @@ from bonit.register_export import atomic_output, export_csv, publish_snapshot
 from bonit.rules import classify, reporting_period, suggested_region
 from bonit.web import SCHEMA, Handler, OperatorRegister, Workspace, diagnostics
 from bonit.web_accounts import load_accounts, new_hash
+from bonit.web_completeness import periods, region_files, set_online_receipt
 from bonit.web_registry import RegistryLocation, migrate_registry
 
 
@@ -88,6 +89,30 @@ class FinalRulesTests(unittest.TestCase):
         with patch('bonit.appendices.pdf_types', side_effect=AssertionError('cover was classified')):
             self.assertIsNone(classify_content(Path('unused'), 'Сопроводительное письмо.pdf', '', '.pdf'))
 
+    def test_appendix_workbook_preserves_individual_forms_and_mixed_directions(self):
+        sheets = [
+            ('Главная', [{0: 'Опись приложений к бонитировке'}]),
+            ('КРС-3.1', [{0: 'Отчёт о постановке быков-производителей молочного направления',
+                         1: 'Дата завоза семени'}]),
+            ('КРС-5.2', [{0: 'Отчёт о наличии племенных быков-производителей мясного направления',
+                         1: 'Наличие быков на отчётную дату'}]),
+        ]
+        with patch('bonit.appendices.Spreadsheet.sheets', return_value=iter(sheets)):
+            result = classify_content(Path('unused'), 'Приложения.xlsx', '', '.xlsx')
+        self.assertEqual(result.kind, 'Комплект приложений')
+        self.assertEqual(result.direction, '')
+        self.assertEqual(result.sheets, (('КРС-3.1', 'КРС-3.1'), ('КРС-5.2', 'КРС-5.2')))
+        wrong_name = ('КРС-5.1', sheets[-1][1])
+        with patch('bonit.appendices.Spreadsheet.sheets', return_value=iter([*sheets[:2], wrong_name])):
+            result = classify_content(Path('unused'), 'Приложения.xlsx', '', '.xlsx')
+        self.assertEqual(result.kind, '')
+        self.assertEqual(result.sheets, (('КРС-3.1', 'КРС-3.1'),))
+        with patch('bonit.appendices.Spreadsheet.sheets', return_value=iter([*sheets, wrong_name])):
+            result = classify_content(Path('unused'), 'Приложения.xlsx', '', '.xlsx')
+        self.assertEqual(result.kind, 'Комплект приложений')
+        self.assertIn('неподтверждённым номером', result.evidence)
+        self.assertEqual(result.sheets, (('КРС-3.1', 'КРС-3.1'), ('КРС-5.2', 'КРС-5.2')))
+
     def test_archive_path_and_budget_guards(self):
         self.assertEqual(checked_path('папка/отчет.xlsx'), 'папка/отчет.xlsx')
         for name in ('../образец.txt', '/образец.txt', 'C:\\образец.txt', 'папка/пример\u202e.txt'):
@@ -139,6 +164,29 @@ class RegistryStabilityTests(unittest.TestCase):
         return closing(Register(self.profile, self.documents, database=location.database,
                                 expected_identity=location.identity, local_database=True,
                                 regional_storage=True, storage_guard=location.guard_storage))
+
+    def test_completeness_offers_2025_and_keeps_online_receipts_separate_by_year(self):
+        with self.open_register(self.open_location()) as register:
+            db = register.db
+            operator = SimpleNamespace(sees=lambda region: region == '12')
+            self.assertEqual(periods(db, operator, '2026'), ['2026', '2025'])
+            files = region_files(db, '12', '2025')['files']
+            self.assertTrue(any(file['status'] == 'missing' and file['form_code'] == 'КРС-3.1'
+                                for file in files))
+            self.assertTrue(any(file['status'] == 'missing' and file['kind'] == 'Региональный свод'
+                                for file in files))
+            self.assertEqual(region_files(db, '12', '2024')['files'], [])
+
+            def online_status(period):
+                return next(file['status'] for file in region_files(db, '12', period)['files']
+                            if file['form_code'] == 'КРС-1.1')
+
+            self.assertEqual(online_status('2025'), 'online_missing')
+            set_online_receipt(db, '12', '2025', 'КРС-1.1', True)
+            self.assertEqual(online_status('2025'), 'online_received')
+            self.assertEqual(online_status('2026'), 'online_missing')
+            set_online_receipt(db, '12', '2025', 'КРС-1.1', False)
+            self.assertEqual(online_status('2025'), 'online_missing')
 
     def test_manual_directory_paths_preserve_distinct_files_and_retries(self):
         source = self.root / 'supplement.txt'
@@ -383,7 +431,8 @@ class RegistryStabilityTests(unittest.TestCase):
         stop.is_set = lambda: stop.cycles >= 3
         stop.wait = lambda _: setattr(stop, 'cycles', stop.cycles + 1)
         server = SimpleNamespace(import_lock=threading.RLock(), stop=stop, lock=threading.RLock(),
-                                 register=lambda: self.open_register(location), cleanup_uploads=lambda: None)
+                                 register=lambda: self.open_register(location), cleanup_uploads=lambda: None,
+                                 updates=SimpleNamespace(maintenance=False))
         attempts = 0
 
         def first_snapshot_fails(register):
@@ -530,49 +579,98 @@ class RegistryStabilityTests(unittest.TestCase):
         access.save_user({**args, 'password': ''}, {'12'})
         self.assertIsNotNone(SessionStore(self.profile, None).sign_in('operator', 'uvwxyz'))
 
-    def test_history_queue_can_resume_and_new_mail_has_its_own_cursor(self):
-        from datetime import date
+    def test_full_mail_scan_skips_registry_sources_and_retries_missing_mail(self):
         from bonit import web_mail
 
-        period = (date(2025, 1, 1), date(2026, 1, 1))
-        lock = threading.RLock()
-        stop = threading.Event()
-        client = SimpleNamespace(response=lambda _: ('UIDNEXT', [b'125']))
+        raw = {number: message(str(number).encode()) for number in range(1, 26)}
+        folder = b'INBOX'
+        prefix = f'imap:test:{folder.hex()}:77:'
+        with closing(Register(self.profile, self.documents)) as register:
+            register.ingest(raw[7], prefix + '7', period='2025')
+            register.ingest(raw[8], 'eml:previously-imported', period='2025')
         seen = []
+        fail = {3}
 
         def command(verb, *args):
             if verb == 'SEARCH':
-                values = range(1, 125) if 'SINCE' in args else [125]
-                return 'OK', [' '.join(map(str, values)).encode()]
+                self.assertEqual(args, (None, 'ALL'))
+                return 'OK', [b' '.join(str(number).encode() for number in raw)]
             number = int(args[0])
-            return 'OK', [f'1 (UID {number} RFC822.SIZE 25)'.encode()]
+            return 'OK', [f'1 (UID {number} RFC822.SIZE {len(raw[number])})'.encode()]
 
         def body(_, uid, size, cancel):
-            seen.append(int(uid))
-            return message(uid.encode())
+            number = int(uid)
+            seen.append(number)
+            if number in fail:
+                raise ValueError('Условный отказ загрузки')
+            return raw[number]
 
-        client.uid = command
+        args = (SimpleNamespace(uid=command), folder, 'test', {'period': '2025'}, self.profile,
+                self.documents, threading.RLock(), threading.Event())
+
+        def scan(epoch):
+            seen.clear()
+            result = web_mail.ScanResult()
+            with patch('bonit.web_mail.imap.select_epoch', return_value=epoch), patch(
+                    'bonit.web_mail.imap.read_message', side_effect=body):
+                web_mail.sync_folder(*args, result)
+            return result
+
+        first = scan('77')
+        self.assertEqual((first.imported, first.skipped, len(first.issues)), (22, 2, 1))
+        self.assertEqual(seen, [number for number in raw if number != 7])
+        fail.clear()
+        self.assertEqual(scan('77'), web_mail.ScanResult(imported=1, skipped=24))
+        self.assertEqual(seen, [3])
+        self.assertEqual(scan('80'), web_mail.ScanResult(skipped=25))
+        self.assertEqual(seen, list(raw))
+        self.assertEqual(scan('80'), web_mail.ScanResult(skipped=25))
+        self.assertEqual(seen, [])
         with closing(Register(self.profile, self.documents)) as register:
-            register.db.executescript(SCHEMA)
-            web_mail.start_history(register.db, period, 100)
-        args = (client, b'INBOX', 'test', {'period': '2025'}, self.profile, self.documents, lock, stop, [])
-        with patch('bonit.web_mail.imap.select_epoch', return_value='77'), patch(
-                'bonit.web_mail.imap.read_message', side_effect=body):
-            self.assertEqual(web_mail.sync_folder(*args, history=period, job='search'), 0)
-            self.assertEqual(web_mail.sync_folder(*args, history=period, job='run', limit=8), 8)
-            self.assertEqual(web_mail.sync_folder(*args, limit=8), 1)
-            stop.set()
-            self.assertEqual(web_mail.sync_folder(*args, history=period, job='run', limit=8), 0)
-            stop.clear()
-            for _ in range(15):
-                web_mail.sync_folder(*args, history=period, job='run', limit=8)
-        with closing(Register(self.profile, self.documents)) as register:
-            state = web_mail.history_status(register.db)
-            self.assertEqual((state['imported'], state['remaining']), (124, 0))
-            self.assertEqual(len(register.inbox()), 125)
+            self.assertEqual(len(register.inbox()), 25)
             self.assertEqual(register.db.execute('PRAGMA foreign_key_check').fetchall(), [])
-        self.assertEqual(seen[:9], list(range(1, 9)) + [125])
-        self.assertEqual(len(set(seen)), 125)
+
+    def test_web_mail_runs_only_on_request_and_does_not_queue_second_click(self):
+        from bonit import web_mail
+
+        started = threading.Event()
+        release = threading.Event()
+
+        def scan(*args, **kwargs):
+            started.set()
+            if not release.wait(5):
+                raise AssertionError('Тест не разрешил закончить проверку')
+            return web_mail.ScanResult(imported=2, skipped=1)
+
+        with patch('bonit.web.web_mail.synchronize', side_effect=scan) as synchronize, patch(
+                'bonit.web.web_mail.list_folders', return_value=[]), patch('bonit.web.mail_password'):
+            with self.audit_http() as (server, request):
+                try:
+                    self.assertEqual(request('/api/mail-connection', {'host': 'imap.example.test',
+                        'login': 'test@example.test', 'password': 'fixture'})[0], 200)
+                    self.assertEqual(request('/api/settings', {'folder': 'INBOX', 'minutes': 1})[0], 200)
+                    self.assertEqual(json.loads(request('/api/mail-status')[1])['state'], 'ready')
+                    self.assertFalse(started.wait(0.1))
+                    with server.lock, server.register() as register:
+                        self.assertEqual(register.profile()['minutes'], 0)
+                    self.assertEqual(request('/api/mail-check', {})[0], 200)
+                    self.assertTrue(started.wait(2))
+                    self.assertEqual(json.loads(request('/api/mail-status')[1])['state'], 'running')
+                    self.assertEqual(request('/api/mail-check', {})[0], 200)
+                    self.assertEqual(request('/api/mail-history', {})[0], 404)
+                    release.set()
+                    deadline = time.monotonic() + 2
+                    while time.monotonic() < deadline:
+                        status = json.loads(request('/api/mail-status')[1])
+                        if status['state'] == 'done':
+                            break
+                        time.sleep(0.01)
+                    self.assertEqual(status['state'], 'done')
+                    self.assertIn('Новых писем: 2', status['message'])
+                    self.assertIn('Уже в реестре: 1', status['message'])
+                    self.assertEqual(synchronize.call_count, 1)
+                finally:
+                    release.set()
 
     def test_storage_probe_leaves_documents_untouched(self):
         from bonit.web_storage import check_storage
@@ -659,6 +757,57 @@ class RegistryStabilityTests(unittest.TestCase):
                     self.assertEqual(sorted(job.result()[0] for job in results), [200, 409])
             finally:
                 server.shutdown()
+
+    def test_unassigned_letter_is_shared_until_an_operator_assigns_their_region(self):
+        with self.audit_http() as (server, admin):
+            base = f'http://127.0.0.1:{server.server_port}'
+
+            def client(login, regions):
+                settings = {'login': login, 'password': 'fixture-password', 'regions': regions,
+                            'admin': False, 'all_regions': False, 'enabled': True}
+                self.assertEqual(admin('/api/admin/users', settings)[0], 200)
+                opener = build_opener(HTTPCookieProcessor(CookieJar()))
+
+                def request(path, data=None):
+                    body = json.dumps(data).encode() if data is not None else None
+                    try:
+                        response = opener.open(Request(base + path, body, {'X-Bonit-Request': 'workspace'}), timeout=5)
+                    except HTTPError as error:
+                        response = error
+                    with response:
+                        return response.code, response.read()
+
+                self.assertEqual(request('/api/login', {'email': login, 'password': settings['password']})[0], 200)
+                return request
+
+            assigned = client('assigned', ['12', '14'])
+            other = client('other', ['13'])
+            with server.lock, server.register() as register:
+                letter = register.ingest(message(b'unassigned'), 'eml:unassigned', period='2025')
+                file = next(row for row in register.detail(letter, classify=False)[1] if row['source'] == 'attachments')
+                unrelated = register.ingest(message(b'regional'), 'eml:regional', region='13', period='2025')
+            endpoint = f'/api/letters/{letter}'
+            download = f"/api/files/{file['id']}/source"
+            for operator in (assigned, other):
+                self.assertIn(letter, {row['id'] for row in json.loads(operator('/api/inbox')[1])})
+                self.assertEqual(operator(endpoint)[0], 200)
+                self.assertEqual(operator(download), (200, b'unassigned'))
+                self.assertIn(letter.encode(), operator('/api/email-registry.csv')[1])
+            self.assertEqual(assigned(f'/api/letters/{unrelated}')[0], 404)
+            card = json.loads(assigned(endpoint)[1])
+            update = {'revision': card['revision'], 'previous': ['', '2025'], 'region': '13', 'period': '2025'}
+            self.assertEqual(card['region'], '')
+            self.assertEqual(assigned(endpoint + '/region', update)[0], 403)
+            self.assertEqual(assigned(endpoint + '/region', {**update, 'region': '14'})[0], 200)
+            card = json.loads(assigned(endpoint)[1])
+            self.assertEqual(card['region'], '14')
+            self.assertEqual(assigned(endpoint + '/region',
+                {**update, 'revision': card['revision'], 'previous': ['14', '2025'], 'region': ''})[0], 403)
+            self.assertEqual(other(endpoint)[0], 404)
+            self.assertEqual(other(download)[0], 404)
+            self.assertNotIn(letter.encode(), other('/api/inbox')[1])
+            self.assertNotIn(letter.encode(), other('/api/email-registry.csv')[1])
+            self.assertNotIn(file['id'].encode(), other('/api/file-registry.csv')[1])
 
     def test_confirmed_mail_recovers_from_original_after_interruption(self):
         raw = message()

@@ -13,6 +13,7 @@ def write_runtime_report(destination):
     from importlib.metadata import version
     from pathlib import Path
     from xml.parsers import expat
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
     from bonit import __version__
     from bonit.archives import archive_library
@@ -28,6 +29,9 @@ def write_runtime_report(destination):
     with sqlite3.connect(':memory:') as db:
         sqlite_source_id = db.execute('SELECT sqlite_source_id()').fetchone()[0]
     tls = ssl.create_default_context()
+    probe = b'Bonit runtime probe'
+    signer = Ed25519PrivateKey.generate()
+    signer.public_key().verify(signer.sign(probe), probe)
 
     report = {
         'bonit': __version__,
@@ -50,6 +54,9 @@ def write_runtime_report(destination):
         },
         'pypdf': version('pypdf'),
         'xlrd': version('xlrd'),
+        'cryptography': version('cryptography'),
+        'ed25519': True,
+        'packaging': version('packaging'),
     }
     Path(destination).write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
 

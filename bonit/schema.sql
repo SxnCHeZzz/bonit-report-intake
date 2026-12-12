@@ -39,6 +39,14 @@ CREATE TABLE IF NOT EXISTS retired_storage_paths (
     path TEXT PRIMARY KEY, file_id TEXT NOT NULL REFERENCES files(id)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS accepted_key ON files(report_key) WHERE review = 'accepted';
+CREATE TABLE IF NOT EXISTS file_workbook_forms (
+    file_id TEXT PRIMARY KEY NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    sheets TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS online_form_receipts (
+    region TEXT NOT NULL, period TEXT NOT NULL, form_code TEXT NOT NULL,
+    PRIMARY KEY (region, period, form_code)
+);
 CREATE TABLE IF NOT EXISTS audit (
     id INTEGER PRIMARY KEY, created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     event TEXT NOT NULL, object_id TEXT NOT NULL, payload TEXT NOT NULL

@@ -4,28 +4,43 @@ const $ = (selector) => document.querySelector(selector);
 const letterPanel = $('#letter');
 const queue = $('#letters');
 const workspace = $('.workspace');
+const letterSplitter = $('#letter-splitter');
 const dialog = $('#dialog');
 const picker = $('#picker');
+const completenessPage = location.pathname === '/completeness';
 const state = { inbox: [], letter: null, target: null, catalog: {}, mailStatus: '' };
+const updater = { status: null, revision: 0 };
+const updateDialog = $('#update-dialog');
+const updateInstallPhases = new Set(['downloading', 'draining', 'backup', 'installing', 'verifying', 'rolling_back']);
+const updateOutcomePhases = new Set(['restarted', 'failed']);
 const statusOptions = [['all', 'Все письма'], ['action', 'К обработке'], ['cloud', 'Ожидают файлы'], ['done', 'Обработаны']];
 const entities = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (char) => entities[char]);
 const option = (value, label, current) => `<option value="${esc(value)}" ${current === value ? 'selected' : ''}>${esc(label)}</option>`;
 const button = (label, action, style = 'quiet', id = '') => `<button type="button" class="button ${style}" data-action="${action}" data-id="${esc(id)}">${esc(label)}</button>`;
+const backToLetters = button('‹ К письмам', 'back', 'quiet back');
 const pill = (text, type = '') => `<span class="pill ${type}">${esc(text)}</span>`;
 const field = (label, name, value = '', type = 'text') => `<label class="field">${esc(label)}<input name="${name}" type="${type}" value="${esc(value)}"></label>`;
 const dateFormatter = new Intl.DateTimeFormat('ru-RU', { timeZone: 'Europe/Moscow', day: 'numeric', month: 'short' });
 const fullDateFormatter = new Intl.DateTimeFormat('ru-RU', { timeZone: 'Europe/Moscow', dateStyle: 'medium', timeStyle: 'short' });
+const regionSearchText = (value) => value.toLocaleLowerCase('ru').replaceAll('ё', 'е');
+const regionMatches = (label, query) => regionSearchText(query).trim().split(/\s+/)
+  .every((term) => regionSearchText(label).includes(term));
+
+function formatMailDate(value, formatter) {
+  const date = new Date(value?.replace(/^(\d+)-([A-Za-z]+)-(\d+) /, '$1 $2 $3 '));
+  return Number.isNaN(date.getTime()) ? '' : formatter.format(date);
+}
 
 function displayDate(row, formatter, label = false) {
   const candidates = [
     [row.received, 'Получено'],
     [row.sent, 'Отправлено'],
-    [row.registered.replace(' ', 'T') + 'Z', 'Зарегистрировано'],
+    [row.registered && row.registered.replace(' ', 'T') + 'Z', 'Зарегистрировано'],
   ];
   for (const [value, fieldName] of candidates) {
-    const date = new Date(value.replace(/^(\d+)-([A-Za-z]+)-(\d+) /, '$1 $2 $3 '));
-    if (!Number.isNaN(date.getTime())) return label ? `${fieldName} ${formatter.format(date)} МСК` : formatter.format(date);
+    const formatted = formatMailDate(value, formatter);
+    if (formatted) return label ? `${fieldName} ${formatted} МСК` : formatted;
   }
   return '';
 }
@@ -36,13 +51,15 @@ function fileSize(size) {
   return `${size} Б`;
 }
 
-async function request(path, data) {
-  const config = data === undefined ? {} : {
+async function request(path, data, { keepPage = false, ...options } = {}) {
+  const config = data === undefined ? options : {
+    ...options,
     method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Bonit-Request': 'workspace' }, body: JSON.stringify(data),
   };
   const response = await fetch(path, config);
+  if (response.status === 401 && path !== '/api/login' && !keepPage && !$('#application').hidden
+      && !updater.awaitingRestart && !updater.reloading) location.reload();
   const result = await response.json();
-  if (response.status === 401 && path !== '/api/login' && !$('#application').hidden) location.reload();
   if (!response.ok) {
     const error = new Error(result.error);
     error.status = response.status;
@@ -77,22 +94,41 @@ function visibleLetters() {
   const filter = $('#status').value;
   const region = $('#region-filter').value;
   return state.inbox.filter((row) => matchesStatus(row, filter) && (region === 'all' || (row.region || 'unknown') === region)
-    && query.every((term) => `${row.subject} ${row.sender} ${row.region_name}`.toLocaleLowerCase().includes(term)));
+    && query.every((term) => `${row.subject} ${row.sender} ${row.region_name || 'Без региона'}`.toLocaleLowerCase().includes(term)));
 }
 
 function renderQueue() {
   const previous = queue.scrollTop;
   const focusedLetter = document.activeElement?.dataset.action === 'letter' ? document.activeElement.dataset.id : '';
   const currentStatus = $('#status').value;
+  const triage = $('#show-unassigned');
+  triage.hidden = !state.catalog.can_triage;
+  triage.setAttribute('aria-pressed', $('#region-filter').value === 'unknown');
+  triage.querySelector('.count').textContent = state.inbox.filter((row) => !row.region).length;
   $('#metrics').innerHTML = statusOptions.map(([filter, title]) => `<button type="button" class="metric" data-action="filter" data-id="${filter}" aria-pressed="${currentStatus === filter}"><span>${title}</span><strong>${state.inbox.filter((row) => matchesStatus(row, filter)).length}</strong></button>`).join('');
   const rows = visibleLetters();
   $('#queue-count').textContent = rows.length;
-  queue.innerHTML = rows.length ? rows.map((row) => `
+  if (!rows.length) {
+    queue.innerHTML = `<p class="empty">${state.inbox.length ? 'Писем по этим фильтрам нет' : 'Здесь появятся входящие письма'}</p>`;
+  } else if (workspace.dataset.view === 'table') {
+    queue.innerHTML = `<table class="letters-table" aria-label="Входящие письма">
+      <thead><tr><th scope="col">Отправитель</th><th scope="col">Тема</th><th scope="col">Регион</th><th scope="col">Дата</th><th scope="col">Пометки</th></tr></thead>
+      <tbody>${rows.map((row) => `<tr data-letter="${esc(row.id)}" class="${state.target === row.id ? 'selected' : ''}">
+        <td>${esc(row.sender || 'Отправитель неизвестен')}</td>
+        <td><button type="button" class="letter-subject" data-action="letter" data-id="${esc(row.id)}" aria-current="${state.target === row.id}">${esc(row.subject || 'Без темы')}</button></td>
+        <td>${esc(row.region_name || 'Без региона')}</td>
+        <td><span class="timestamp">${displayDate(row, fullDateFormatter)}</span></td>
+        <td><div class="table-statuses">${pill(row.status_name, row.status)}
+          ${row.informational ? pill('Информационное письмо') : ''}</div></td>
+      </tr>`).join('')}</tbody></table>`;
+  } else {
+    queue.innerHTML = rows.map((row) => `
     <button class="letter-row" type="button" data-action="letter" data-id="${row.id}" aria-current="${state.target === row.id}">
       <span class="row-line"><strong class="subject">${esc(row.subject || 'Без темы')}</strong><span class="timestamp">${displayDate(row, dateFormatter)}</span></span>
       <span class="sender">${esc(row.sender || 'Отправитель неизвестен')}</span>
       <span class="row-line row-meta"><span>${esc(row.region_name || 'Регион не определён')}</span>${pill(row.status_name, row.status)}</span>
-    </button>`).join('') : `<p class="empty">${state.inbox.length ? 'Писем по этим фильтрам нет' : 'Здесь появятся входящие письма'}</p>`;
+    </button>`).join('');
+  }
   queue.scrollTop = previous;
   if (focusedLetter) queue.querySelector(`[data-id="${focusedLetter}"]`)?.focus({ preventScroll: true });
 }
@@ -104,15 +140,25 @@ function loadInbox() {
 }
 
 async function fetchInbox() {
-  const region = $('#region-filter').value;
   const inbox = await request('/api/inbox');
   if (state.inboxLoaded && JSON.stringify(state.inbox) === JSON.stringify(inbox)) return;
   state.inboxLoaded = true;
   state.inbox = inbox;
-  const regions = new Map(state.inbox.map((row) => [row.region || 'unknown', row.region_name || 'Регион не определён']));
-  $('#region-filter').innerHTML = option('all', 'Все регионы', region)
-    + [...regions].sort((a, b) => a[1].localeCompare(b[1], 'ru')).map(([id, name]) => option(id, name, region)).join('');
+  renderInboxRegions();
   renderQueue();
+}
+
+function renderInboxRegions() {
+  const region = $('#region-filter').value;
+  const regions = new Map(state.inbox.filter((row) => row.region).map((row) => [row.region, row.region_name]));
+  $('#region-filter').innerHTML = option('all', 'Все регионы', region)
+    + (state.catalog.can_triage ? option('unknown', 'Без региона', region) : '')
+    + [...regions].sort((a, b) => a[1].localeCompare(b[1], 'ru')).map(([id, name]) => option(id, name, region)).join('');
+}
+
+function showFirstVisibleLetter() {
+  workspace.classList.remove('show-letter');
+  return openLetter(visibleLetters()[0]?.id);
 }
 
 let letterRequest = 0;
@@ -120,8 +166,8 @@ async function openLetter(id, reveal = false, preserve = false) {
   const sequence = ++letterRequest;
   const changed = state.letter?.id !== id;
   state.target = id;
-  if (reveal) workspace.classList.add('show-letter');
   renderQueue();
+  if (reveal) workspace.classList.add('show-letter');
   letterPanel.setAttribute('aria-busy', 'true');
   if (!id) {
     workspace.classList.remove('show-letter');
@@ -133,19 +179,20 @@ async function openLetter(id, reveal = false, preserve = false) {
   }
   if (changed) {
     state.letter = null;
-    letterPanel.innerHTML = '<p class="empty">Открываем письмо…</p>';
+    letterPanel.innerHTML = `<div class="card-header">${backToLetters}</div><p class="empty">Открываем письмо…</p>`;
   }
   try {
     const row = await request(`/api/letters/${id}`);
     if (sequence !== letterRequest) return;
     state.letter = row;
     renderLetter(preserve);
-    if (reveal && matchMedia('(max-width: 730px)').matches) $('#letter-title')?.focus();
+    if (reveal && workspace.classList.contains('show-letter') && !letterSplitter.offsetWidth &&
+        (workspace.dataset.view === 'table' || matchMedia('(max-width: 730px)').matches)) $('#letter-title')?.focus();
   } catch (error) {
     if (sequence !== letterRequest) return;
     if (changed || error.status === 404) {
       state.letter = null;
-      letterPanel.innerHTML = `<p class="empty">${esc(error.message)}</p>`;
+      letterPanel.innerHTML = `<div class="card-header">${backToLetters}</div><p class="empty">${esc(error.message)}</p>`;
     }
     throw error;
   } finally {
@@ -171,16 +218,18 @@ function linkRow(link, files) {
 }
 
 const sourceLabels = { attachments: 'Вложение', extracted: 'Из архива', manual: 'Добавлено вручную', original: 'Оригинал письма' };
+const archiveLabels = { done: 'Распакован', pending: 'Ожидает распаковки', issues: 'Ошибка распаковки' };
 const fileHasStorageIssue = (file) => file.state !== 'stored' || ['pending', 'issues'].includes(file.archive_state);
 
-function fileRow(file, attention = false, inArchive = false) {
+function fileRow(file, attention = false) {
   const pending = file.document && file.review === 'pending';
   const stored = file.state === 'stored';
   const label = file.kind || (file.document ? 'Тип не определён' : sourceLabels[file.source]);
   const problem = file.issue || (fileHasStorageIssue(file) ? 'Файл ещё не готов к учёту' : attention ? file.classification_problem : '');
+  const review = pending && !file.review_problem && stored ? 'Готов к подтверждению' :
+    { accepted: 'Принят', duplicate: 'Повтор', previous: 'Предыдущая редакция' }[file.review];
   const metadata = [label, file.form_code !== file.kind ? file.form_code : '', file.direction,
-    file.document ? sourceLabels[file.source] : '',
-    { accepted: 'Принят', duplicate: 'Повтор', previous: 'Предыдущая редакция' }[file.review], fileSize(file.size)];
+    file.document ? sourceLabels[file.source] : '', review, fileSize(file.size)];
   return `<div class="file-row${attention ? ' needs-attention' : ''}">
     <div class="object"><div class="object-copy">
       <strong>${esc(file.name)}</strong><small>${esc(metadata.filter(Boolean).join(' · '))}</small>
@@ -188,92 +237,265 @@ function fileRow(file, attention = false, inArchive = false) {
       ${problem ? `<small class="file-issue">${esc(problem)}</small>` : ''}
     </div></div>
     <div class="inline-actions">
-      ${attention && file.document && stored && !inArchive ? button('Уточнить', 'file-edit', 'secondary', file.id) : ''}
+      ${attention && file.document && stored ? button('Уточнить', 'file-edit', 'secondary', file.id) : ''}
       ${fileHasStorageIssue(file) && file.state !== 'hold' ? button('Повторить', 'file-retry', 'secondary', file.id) : ''}
       ${stored || file.document ? `<details class="file-actions"><summary>Действия</summary><div class="inline-actions">
         ${stored && file.file_format === '.pdf' && file.size <= 80 * 1048576 ? `<a class="button quiet" target="_blank" rel="noopener" href="/api/files/${file.id}">Открыть PDF ↗</a>` : ''}
         ${stored ? `<a class="button quiet" href="/api/files/${file.id}/source" download>Скачать исходник ↓</a>` : ''}
-        ${file.document && !(attention && stored && !inArchive) ? button('Изменить тип', 'file-edit', 'quiet', file.id) : ''}
+        ${file.document && !(attention && stored) ? button('Изменить тип', 'file-edit', 'quiet', file.id) : ''}
         ${pending && stored && !file.review_problem ? button('Принять отдельно', 'file-accept', 'quiet', file.id) : ''}
       </div></details>` : ''}
     </div></div>`;
 }
 
-function archiveTree(items, expanded) {
-  const map = new Map();
-  for (const file of items) {
-    const siblings = map.get(file.parent_id) || [];
-    siblings.push(file);
-    map.set(file.parent_id, siblings);
-  }
-  function branch(file) {
-    if (!file.archive_state) return fileRow(file, false, true);
-    return `<details class="file-group" data-archive="${file.id}" ${expanded.has(file.id) ? 'open' : ''}>
-      <summary>${esc(file.name)} · ${fileSize(file.size)}</summary>
-      ${fileRow(file, false, true)}${(map.get(file.id) || []).map(branch).join('')}</details>`;
-  }
-  return (map.get(null) || []).filter((file) => file.archive_state || (!file.document && file.source !== 'original')).map(branch).join('');
-}
-
 function documentGroup(title, files, attention = false) {
   if (!files.length) return '';
-  return `<section class="document-group${attention ? ' attention-group' : ''}">
-    <h4>${title} <span>${files.length}</span></h4>
-    ${files.map((file) => fileRow(file, attention)).join('')}
-  </section>`;
+  return `<section class="document-group"><h4>${title}</h4>
+    ${files.map((file) => fileRow(file, attention)).join('')}</section>`;
+}
+
+function letterFiles(row, attention, expanded, preserve, tableView) {
+  const children = new Map();
+  const parents = new Map();
+  for (const file of row.files) {
+    const siblings = children.get(file.parent_id) || [];
+    siblings.push(file);
+    children.set(file.parent_id, siblings);
+    parents.set(file.id, file.parent_id);
+  }
+  const attentionBranches = new Set(attention);
+  for (const fileId of attention) {
+    let parent = parents.get(fileId);
+    while (parent && !attentionBranches.has(parent)) {
+      attentionBranches.add(parent);
+      parent = parents.get(parent);
+    }
+  }
+
+  function branch(file) {
+    const content = fileRow(file, attention.has(file.id));
+    if (!file.archive_state) return content;
+    const members = children.get(file.id) || [];
+    const needsAttention = attentionBranches.has(file.id);
+    const open = expanded.get(file.id) ?? true;
+    const archiveLabel = file.archive_state === 'done' && !members.length
+      ? 'Распакован, файлов нет' : archiveLabels[file.archive_state];
+    return `<details class="file-group" data-archive="${file.id}" ${open ? 'open' : ''}>
+      <summary>${esc(file.name)} · ${archiveLabel}${needsAttention && file.archive_state === 'done' ? ' · Требует внимания' : ''}</summary>
+      ${content}${members.map(branch).join('')}</details>`;
+  }
+
+  const roots = (children.get(null) || []).filter((file) => file.source !== 'original');
+  const unlinked = roots.filter((file) => file.link_id == null);
+  const archives = unlinked.filter((file) => file.archive_state);
+  const attachments = unlinked.filter((file) => !file.archive_state);
+  const linked = row.links.map((link) => `<div class="linked-files">
+    ${linkRow(link, row.files)}${roots.filter((file) => file.link_id === link.id).map(branch).join('')}
+  </div>`).join('');
+  const upload = `<div class="upload-zone" data-drop="">Перетащите файлы или папки сюда</div>
+    <div class="inline-actions">${button('Добавить файлы', 'upload', 'secondary')}${button('Добавить папку', 'upload-folder', 'secondary')}</div>`;
+  if (tableView) {
+    return `<div class="file-columns">
+      <section class="file-column"><h3>Архивы</h3>${archives.map(branch).join('') || '<p class="hint">Архивов нет</p>'}</section>
+      <section class="file-column"><h3>Вложения</h3>${attachments.map(branch).join('') || '<p class="hint">Вложений нет</p>'}${upload}</section>
+      <section class="file-column"><h3>Файлы по ссылкам</h3>${linked || '<p class="hint">Облачных ссылок нет</p>'}</section>
+    </div>`;
+  }
+  const documents = row.files.filter((file) => file.source !== 'original' && file.document && !file.archive_state);
+  const attentionFiles = documents.filter((file) => attention.has(file.id));
+  const ready = documents.filter((file) => !attention.has(file.id) && file.review === 'pending');
+  const reviewed = documents.filter((file) => !attention.has(file.id) && file.review !== 'pending');
+  const sourceFiles = [...archives, ...attachments.filter((file) => !file.document)];
+  const sourcesOpen = (preserve ? $('.letter-archives')?.open : undefined)
+    ?? (archives.length > 0 || sourceFiles.some((file) => attentionBranches.has(file.id)));
+  const historyOpen = preserve && $('.document-history')?.open;
+  return `<div class="file-list">
+    ${linked ? `<section><h3>Файлы по ссылкам</h3>${linked}</section>` : ''}
+    <section><h3>Документы</h3>${upload}
+      ${documentGroup('Требуют внимания', attentionFiles, true)}
+      ${documentGroup(row.informational ? 'Документы письма' : 'Готовы к подтверждению', ready)}
+      ${reviewed.length ? `<details class="document-history" ${historyOpen ? 'open' : ''}><summary>Уже проверены · ${reviewed.length}</summary>${reviewed.map((file) => fileRow(file)).join('')}</details>` : ''}
+      ${sourceFiles.length ? `<details class="letter-archives" ${sourcesOpen ? 'open' : ''}><summary>Архивы и исходные материалы</summary>${sourceFiles.map(branch).join('')}</details>` : ''}
+      ${!documents.length && !sourceFiles.length && !linked ? '<p class="hint">В письме нет документов.</p>' : ''}
+    </section>
+  </div>`;
 }
 
 function renderLetter(preserve = false) {
   const row = state.letter;
   const status = state.inbox.find((item) => item.id === row.id) || {};
   const bodyOpen = preserve && $('.mail-body')?.open;
-  const archiveOpen = preserve && $('.letter-archives')?.open;
-  const expanded = new Set(preserve ? [...letterPanel.querySelectorAll('details[data-archive][open]')].map((node) => node.dataset.archive) : []);
-  const attention = [];
-  const ready = [];
-  const reviewed = [];
+  const expanded = new Map(preserve ? [...letterPanel.querySelectorAll('details[data-archive]')]
+    .map((node) => [node.dataset.archive, node.open]) : []);
+  const storageIssues = row.files.filter(fileHasStorageIssue);
+  const originalIssues = storageIssues.filter((file) => file.source === 'original');
+  const classificationIssues = row.informational ? [] : row.files.filter((file) =>
+    file.document && file.review === 'pending' && file.classification_problem);
+  const attention = new Set([...storageIssues, ...classificationIssues].map((file) => file.id));
   const blockers = [];
   const needsRegion = !row.region || !row.period || row.region_conflict;
+  const regionAction = Object.keys(state.catalog.regions).length
+    ? button(!row.region ? 'Назначить регион' : needsRegion ? 'Уточнить регион и год' : 'Изменить', 'region', needsRegion ? 'secondary' : 'quiet')
+    : '<small>Регион может назначить администратор</small>';
   if (needsRegion) blockers.push(row.region_conflict ? 'Есть разные варианты региона. Уточните регион и год.' : 'Укажите регион и отчётный год.');
   if (row.layout_pending) blockers.push(row.layout_issue || 'Файлы ожидают раскладки по папкам.');
   if (!row.parsed) blockers.push(row.import_issue || 'Письмо ещё обрабатывается.');
   if (row.links.some((link) => !link.confirmed && link.status !== 'ignored')) {
     blockers.push('Завершите загрузку файлов по открытым ссылкам.');
   }
-  for (const file of row.files) {
-    if (fileHasStorageIssue(file) || (!row.informational && file.document && file.review === 'pending' && file.classification_problem)) {
-      attention.push(file);
-    } else if (file.document) {
-      (file.review === 'pending' ? ready : reviewed).push(file);
-    }
-  }
-  if (attention.some(fileHasStorageIssue)) blockers.push('Устраните ошибки хранения и распаковки в списке файлов.');
-  if (!row.informational && attention.some((file) => file.document && file.review === 'pending' && file.classification_problem)) {
-    blockers.push('Уточните типы или направления документов, отмеченных в списке.');
-  }
-  const archives = archiveTree(row.files, expanded);
+  if (storageIssues.length) blockers.push('Устраните ошибки хранения и распаковки в списке файлов.');
+  if (classificationIssues.length) blockers.push('Уточните типы или направления документов, отмеченных в списке.');
+  const tableView = workspace.dataset.view === 'table';
+  const fileView = state.fileView || workspace.dataset.view;
+  const subject = esc(row.subject || 'Без темы');
+  const sender = esc(row.sender || 'Отправитель неизвестен');
+  const date = esc(displayDate(row, fullDateFormatter, true));
+  const statusPill = pill(status.status_name || 'Письмо', status.status || '');
+  const statuses = tableView
+    ? `<div class="table-statuses">${statusPill}${row.informational ? pill('Информационное письмо') : ''}</div>`
+    : statusPill;
   letterPanel.innerHTML = `<header class="card-header">
-    <div class="card-top"><button class="button quiet back" type="button" data-action="back">‹ К письмам</button>${pill(status.status_name || 'Письмо', status.status || '')}</div>
-    <h2 tabindex="-1" id="letter-title">${esc(row.subject || 'Без темы')}</h2>
-    <p class="metadata"><span>${esc(row.sender || 'Отправитель неизвестен')}</span><span>${esc(displayDate(row, fullDateFormatter, true))}</span></p>
-    <div class="region-strip"><div><small>Регион и отчётный год</small><strong>${esc(row.region_name || 'Регион не определён')}${row.period ? ` · ${esc(row.period)}` : ' · год не указан'}</strong></div>${button(needsRegion ? 'Уточнить регион и год' : 'Изменить', 'region', needsRegion ? 'secondary' : 'quiet')}</div>
-    <details class="mail-body" ${bodyOpen ? 'open' : ''}><summary>Исходное письмо</summary><p class="body-text">${esc(row.body || 'В письме нет текста.')}</p>
-      ${row.files.filter((file) => file.source === 'original' && file.state === 'stored').map((file) => `<a class="button quiet" href="/api/files/${file.id}/source" download>Скачать EML ↓</a>`).join('')}</details>
+    ${backToLetters}
+    <div class="card-top"><h2 tabindex="-1" id="letter-title" title="${subject}">${subject}</h2>${statuses}</div>
+    <p class="metadata"><span>${sender}</span>${date ? `<span>${date}</span>` : ''}</p>
+    <div class="region-strip"><div><small>Регион и отчётный год</small><strong>${esc(row.region_name || 'Регион не определён')}${row.period ? ` · ${esc(row.period)}` : ' · год не указан'}</strong></div>${regionAction}</div>
+    <details class="mail-body" ${bodyOpen || originalIssues.length ? 'open' : ''}><summary>Исходное письмо</summary>
+      <p class="body-text">${esc(row.body || 'В письме нет текста.')}</p>
+      ${row.files.filter((file) => file.source === 'original' && file.state === 'stored').map((file) => `<a class="button quiet" href="/api/files/${file.id}/source" download>Скачать EML ↓</a>`).join('')}
+      ${originalIssues.map((file) => fileRow(file, true)).join('')}</details>
   </header><div class="sections">
-    ${row.links.length ? `<section class="card-section"><div class="section-heading"><h3>Файлы по ссылкам</h3></div>${row.links.map((link) => linkRow(link, row.files)).join('')}</section>` : ''}
-    <section class="card-section"><div class="section-heading"><h3>Документы</h3><div class="inline-actions">${button('Добавить файлы', 'upload', 'secondary')}${button('Добавить папку', 'upload-folder', 'secondary')}</div></div>
-      <div class="upload-zone" data-drop="">Перетащите файлы или папки сюда</div>
-      ${documentGroup('Требуют внимания', attention, true)}
-      ${documentGroup(row.informational ? 'Документы письма' : 'Готовы к подтверждению', ready)}
-      ${reviewed.length ? `<details class="document-history"><summary>Уже проверены · ${reviewed.length}</summary>${reviewed.map((file) => fileRow(file)).join('')}</details>` : ''}
-      ${archives ? `<details class="letter-archives" ${archiveOpen ? 'open' : ''}><summary>Архивы и исходные материалы</summary>${archives}</details>` : ''}
-      ${!attention.length && !ready.length && !reviewed.length && !row.links.length ? '<p class="hint">В письме нет документов.</p>' : ''}
-    </section>
+    <div class="file-views queue-views" role="group" aria-label="Вид файлов письма">
+      ${[['list', 'Список'], ['table', 'Таблица']].map(([view, label]) => `<button type="button" class="button quiet"
+        data-action="file-view" data-id="${view}" aria-pressed="${fileView === view}" aria-controls="letter-files">${label}</button>`).join('')}
+    </div>
+    <div id="letter-files">${letterFiles(row, attention, expanded, preserve, fileView === 'table')}</div>
     <div class="footer"><label class="check-label"><input id="informational" type="checkbox" ${row.informational ? 'checked' : ''}> Информационное письмо</label>
       <div>${row.completed ? '' : `<button class="button primary" type="button" data-action="complete" ${blockers.length || completing === row.id ? 'disabled' : ''}>Подтвердить и завершить обработку</button>`}
       ${blockers.length && !row.completed ? `<ul class="completion-blockers">${blockers.map((item) => `<li>${esc(item)}</li>`).join('')}</ul>` : ''}</div>
     </div>
   </div>`;
+}
+
+function renderRegistryRow(row, file) {
+  const symbol = { accepted: '✓', missing: '✕', pending: '○', unavailable: '!', indexing: '○',
+    online_received: '✓', online_missing: '✕' }[file.status];
+  const heading = file.form_code || file.name;
+  const description = file.form_code && file.id ? file.name : file.direction;
+  row.innerHTML = `<span><span class="registry-file-name">${esc(heading)}</span>${description ? `<small>${esc(description)}</small>` : ''}</span><span class="registry-file-status ${esc(file.status)}">
+    <span aria-hidden="true">${symbol}</span> ${esc(file.status_name)}</span>`;
+}
+
+function showRegistryFile(file, region, name, period, row) {
+  const receiptDate = formatMailDate(file.received, fullDateFormatter);
+  const renderFields = (fields) => `<dl class="registry-file-details">${fields
+    .filter(([, value]) => value)
+    .map(([label, value]) => `<dt>${label}</dt><dd>${esc(value)}</dd>`).join('')}</dl>`;
+  const mailDetails = file.id ? renderFields([
+    ['Отправитель письма', file.sender || 'Не указан'],
+    ['Письмо получено', receiptDate ? `${receiptDate} МСК` : 'Дата получения неизвестна'],
+  ]) : '';
+  const fields = [
+    ['Отчётный год', period], ['Регион', name], ['Тип документа', file.kind], ['Номер формы', file.form_code],
+    ['Лист книги', file.sheet], ['Направление', file.direction], ['Хозяйство', file.farm], ['Статус', file.status_name],
+    ['Тема письма', file.subject],
+    ['Источник файла', file.source], ['Исходный путь', file.relative_name], ['Формат', file.file_format],
+    ['Размер', file.id ? fileSize(file.size) : ''],
+    ['Признаки классификации', file.evidence], ['Причина ошибки', file.issue],
+  ];
+  const details = renderFields(fields);
+  if (typeof file.online_received === 'boolean') {
+    formDialog(file.name, `${details}<p class="hint">Форму заполняют по ссылке на сайте института.</p>
+      <fieldset class="receipt-options"><legend>Отметка о получении</legend>
+        <label class="check-label"><input type="radio" name="received" value="yes" ${file.online_received ? 'checked' : ''}> Получен</label>
+        <label class="check-label"><input type="radio" name="received" value="no" ${file.online_received ? '' : 'checked'}> Не получен</label>
+      </fieldset>`,
+    (data) => request(`/api/completeness/${period}/${encodeURIComponent(region)}`,
+      {form_code: file.form_code, received: data.received === 'yes'}),
+    async (result) => {
+      Object.assign(file, result);
+      renderRegistryRow(row, file);
+    });
+    return;
+  }
+  $('#dialog-content').innerHTML = `<div class="dialog-head"><h2>${esc(file.name)}</h2>${button('Закрыть', 'close')}</div>
+    ${mailDetails}
+    ${file.email_id || file.downloadable ? `<div class="inline-actions">
+      ${file.email_id ? `<a class="button secondary" href="/?letter=${encodeURIComponent(file.email_id)}" title="Открыть исходное письмо">Письмо</a>` : ''}
+      ${file.downloadable ? `<a class="button secondary" href="/api/files/${esc(file.id)}/source" download>${file.sheet ? 'Скачать книгу Excel' : 'Скачать файл'}</a>` : ''}
+    </div>` : ''}
+    ${details}`;
+  dialog.showModal();
+}
+
+async function openRegion(branch, region, name, period) {
+  const list = branch.querySelector('.region-files');
+  if (!branch.open || list.dataset.status) return;
+  list.dataset.status = 'loading';
+  list.textContent = 'Загрузка…';
+  try {
+    const data = await request(`/api/completeness/${period}/${encodeURIComponent(region)}`);
+    const sections = [['reports', 'Отчётные документы'], ['appendices', 'Приложения']];
+    list.innerHTML = sections.map(([section, title]) => `<section class="region-file-section"><h3>${title}</h3>
+      <div class="registry-file-list"></div></section>`).join('');
+    const containers = list.querySelectorAll('.registry-file-list');
+    for (const [index, [section]] of sections.entries()) {
+      const entries = data.files.filter((file) => file.section === section);
+      if (!entries.length) containers[index].textContent = 'Нет записей';
+      for (const file of entries) {
+        const row = document.createElement('button');
+        row.type = 'button';
+        row.className = 'registry-file-row';
+        renderRegistryRow(row, file);
+        row.addEventListener('click', () => showRegistryFile(file, region, name, period, row));
+        containers[index].append(row);
+      }
+    }
+    if (data.note) {
+      const note = document.createElement('p');
+      note.className = 'hint';
+      note.textContent = data.note;
+      list.prepend(note);
+    }
+  } catch (error) {
+    list.textContent = error.message;
+  } finally {
+    delete list.dataset.status;
+  }
+}
+
+function renderCompleteness() {
+  const period = $('#completeness-year').value;
+  const tree = $('#completeness-regions');
+  const regions = Object.entries(state.catalog.regions).sort((a, b) => a[1].localeCompare(b[1], 'ru'));
+  tree.replaceChildren();
+  for (const [region, name] of regions) {
+    const branch = document.createElement('details');
+    branch.dataset.region = region;
+    branch.innerHTML = `<summary>${esc(name)}</summary><div class="region-files" aria-live="polite"></div>`;
+    branch.addEventListener('toggle', () => openRegion(branch, region, name, period));
+    tree.append(branch);
+  }
+  $('#completeness-region-options').innerHTML = regions.map(([, name]) => option(name, name)).join('');
+  filterCompletenessRegions();
+}
+
+function filterCompletenessRegions() {
+  const query = $('#completeness-search').value.trim();
+  const branches = [...$('#completeness-regions').children];
+  for (const branch of branches) {
+    const region = branch.dataset.region;
+    branch.hidden = !regionMatches(`${state.catalog.regions[region]} ${region}`, query);
+  }
+  const empty = $('#completeness-empty');
+  empty.hidden = branches.some((branch) => !branch.hidden);
+  empty.textContent = branches.length ? 'Регионы по этому запросу не найдены' : 'Вам пока не назначены регионы';
+}
+
+function openMatchedCompletenessRegion() {
+  const query = $('#completeness-search').value.trim();
+  if (!query) return;
+  const [branch, ...others] = [...$('#completeness-regions').children].filter((node) => !node.hidden);
+  if (branch && !others.length) branch.open = true;
 }
 
 function formDialog(title, content, submit, afterSave) {
@@ -286,9 +508,10 @@ function formDialog(title, content, submit, afterSave) {
     let result;
     try {
       result = await submit(Object.fromEntries(new FormData(form)));
-      dialog.close();
+      if (form.isConnected && dialog.open) dialog.close();
     } catch (error) {
-      form.querySelector('#form-error').textContent = error.message;
+      if (form.isConnected && dialog.open) form.querySelector('#form-error').textContent = error.message;
+      else notice(error.message, true);
       return;
     } finally {
       submitButton.disabled = false;
@@ -307,37 +530,9 @@ function yearField(saved, fallback) {
     .map((year) => option(year, year, selected)).join('')}</select></label>`;
 }
 
-function mailHistory() {
-  const end = new Date().toLocaleDateString('sv-SE', { timeZone: 'Europe/Moscow' });
-  const firstDay = new Date(end + 'T00:00:00Z');
-  firstDay.setUTCDate(firstDay.getUTCDate() - 29);
-  const start = firstDay.toISOString().slice(0, 10);
-  const form = formDialog('Загрузить письма за период', `
-    <div class="form-grid">
-      <label class="field">Дата начала<input name="start" type="date" value="${start}" required></label>
-      <label class="field">Дата окончания включительно<input name="end" type="date" value="${end}" required></label>
-    </div>
-    <p class="hint">Письма будут загружены из папки, выбранной в настройках. Если включены подпапки, письма из них тоже попадут в загрузку.</p>`,
-    (data) => request('/api/mail-history', data), async () => {
-      $('#history-progress').open = true;
-      await pollWorkspace();
-    });
-  form.querySelector('[type=submit]').textContent = 'Загрузить письма';
-}
-
-const minuteForm = new Intl.PluralRules('ru');
-
-function frequencyLabel(value) {
-  if (!value) return 'Только вручную';
-  if (value === 1) return 'Каждую минуту';
-  const words = { one: 'минуту', few: 'минуты', many: 'минут', other: 'минуты' };
-  return `Каждые ${value} ${words[minuteForm.select(value)]}`;
-}
-
 async function settings(showMailFolders = false, category = 'storage') {
   const mail = showMailFolders || category === 'mail';
   const config = await request('/api/settings');
-  const slots = [...new Set([0, 5, 10, 15, 30, 60, Number(config.minutes)])].sort((a, b) => a - b);
   const form = formDialog(mail ? 'Параметры почты' : 'Хранилище и база данных', `<input type="hidden" name="native_folder_picker" value="${config.native_folder_picker ? 'yes' : ''}">${mail ? '' : `
     <div class="storage-field">${field('Папка документов', 'storage', config.storage)}${button('Выбрать папку…', 'folder-open', 'secondary', 'storage')}</div>
     <div class="storage-field">${field('Локальная папка базы данных', 'database', config.database_default ? '' : config.database)}${button('Выбрать папку базы…', 'folder-open', 'secondary', 'database')}</div>
@@ -355,26 +550,13 @@ async function settings(showMailFolders = false, category = 'storage') {
     <input type="hidden" name="folder" value="${esc(config.folder)}">
     <input type="hidden" name="folder_key" value="${esc(config.folder_key)}">
     <div id="mail-folder-picker" class="storage-picker" aria-label="Папки почты" hidden></div>
-    <label class="field">Частота проверки почты
-      <input id="mail-frequency" type="range" min="0" max="${slots.length - 1}" step="1" value="${slots.indexOf(Number(config.minutes))}" aria-valuetext="${frequencyLabel(Number(config.minutes))}">
-    </label><output class="hint" for="mail-frequency">${frequencyLabel(Number(config.minutes))}</output>
-    <input type="hidden" name="minutes" value="${config.minutes}">
     ${yearField(config.period, config.default_period)}
     <label class="check-label"><input type="checkbox" name="descendants" ${config.descendants ? 'checked' : ''}> Проверять вложенные папки</label>` : ''}`, async (data) => {
     if (mail) data.descendants = Boolean(data.descendants);
     const response = await request('/api/settings', data);
     notice(response.storage_error || 'Настройки сохранены', Boolean(response.storage_error));
-  });
+  }, async () => { if (mail) await updateMailStatus(); });
   if (form.elements.database) form.elements.database.placeholder = 'Локальная папка профиля';
-  const slider = form.querySelector('#mail-frequency');
-  if (!slider) return;
-  slider.addEventListener('input', () => {
-    const minutes = slots[Number(slider.value)];
-    const label = frequencyLabel(minutes);
-    slider.setAttribute('aria-valuetext', label);
-    form.querySelector('output').textContent = label;
-    form.elements.minutes.value = minutes;
-  });
   if (showMailFolders) await openMailFolders();
 }
 
@@ -508,12 +690,21 @@ async function mutate(action, data, message) {
   } catch (error) {
     if ((error.status === 409 || error.status === 404) && state.target === id) {
       await loadInbox().catch(() => {});
-      if (state.target === id) await openLetter(id, false, true).catch(() => {});
+      if (state.target === id) {
+        const visible = state.inbox.some((row) => row.id === id);
+        await (visible ? openLetter(id, false, true) : showFirstVisibleLetter()).catch(() => {});
+      }
     }
     throw error;
   }
   await loadInbox();
-  if (action !== 'complete' && state.target === id) await openLetter(id, false, true);
+  if (action !== 'complete' && state.target === id) {
+    if (action === 'region' && ($('#region-filter').value === 'unknown' || !state.inbox.some((row) => row.id === id))) {
+      await showFirstVisibleLetter();
+    } else {
+      await openLetter(id, false, true);
+    }
+  }
   if (message) notice(message);
   return result;
 }
@@ -643,23 +834,171 @@ async function updateMailStatus(show = false) {
   const indicator = $('#mail-indicator');
   indicator.dataset.state = info.state;
   indicator.querySelector('span').textContent = { idle: state.catalog.admin ? 'Подключить почту' : 'Локальный реестр',
-    'choose-folder': 'Почта подключена',
+    'choose-folder': 'Выберите папку почты', ready: 'Почта подключена',
     running: 'Проверяем почту', done: 'Почта проверена', error: 'Ошибка почты' }[info.state];
   indicator.title = [info.message, info.storage_issue, ...(info.issues || [])].filter(Boolean).join('\n');
-  $('#check').disabled = info.state === 'running' || (!state.catalog.admin && ['idle', 'choose-folder'].includes(info.state));
-  if ((show || info.state !== state.mailStatus) && ['done', 'error'].includes(info.state)) await loadInbox();
-  if (indicator.title && (show || (state.mailStatus === 'running' && info.state !== 'running'))) notice(indicator.title, info.state === 'error');
+  const check = $('#check');
+  check.disabled = info.state === 'running' || (!state.catalog.admin && ['idle', 'choose-folder'].includes(info.state));
+  check.textContent = info.state === 'running' ? 'Проверяем почту…' : 'Проверить почту';
+  if (!completenessPage && (show || info.state !== state.mailStatus) && ['done', 'error'].includes(info.state)) await loadInbox();
+  if (show || (state.mailStatus === 'running' && info.state !== 'running')) {
+    notice(indicator.title || indicator.querySelector('span').textContent, info.state === 'error');
+  }
   state.mailStatus = info.state;
 }
 
 function adminMenu(title = 'Администрирование', entries = [
   ['Почта', 'admin-mail'], ['Хранилище и база данных', 'admin-storage'],
   ['Совместная работа', 'admin-network'], ['Пользователи', 'admin-users'],
-  ['Резервное копирование', 'registry-backup'], ['Технические ошибки', 'admin-diagnostics'],
+  ['Резервное копирование', 'registry-backup'], ['Обновление', 'admin-update'], ['Технические ошибки', 'admin-diagnostics'],
 ]) {
   $('#dialog-content').innerHTML = `<div class="dialog-head"><h2>${esc(title)}</h2>${button('Закрыть', 'close')}</div>
     <div class="admin-list">${entries.map(([label, action, id]) => button(label, action, 'secondary', id)).join('')}</div>`;
   if (!dialog.open) dialog.showModal();
+}
+
+function updateText(element, value) {
+  if (element.textContent !== value) element.textContent = value;
+}
+
+function renderUpdateProgress(selector, visible, value) {
+  const meter = $(selector);
+  meter.hidden = !visible;
+  if (!Number.isFinite(value)) meter.removeAttribute('value');
+  else if (!meter.hasAttribute('value') || meter.value !== value) meter.value = value;
+}
+
+function renderUpdate() {
+  const status = updater.status;
+  const release = state.catalog.admin ? status?.available : null;
+  const offer = release && !release.dismissed;
+  const maintenance = Boolean(status?.maintenance || updater.reconnecting);
+  const reconnect = 'Сервер перезапускается. Подключение восстановится автоматически.';
+  const banner = $('#update-banner');
+  const bannerMessage = maintenance ? (updater.reconnecting ? reconnect : status.message || 'Сервер обновляется. Работа с реестром временно приостановлена.')
+    : offer ? `Доступно обновление ${release.version}` : '';
+  banner.hidden = !bannerMessage;
+  banner.dataset.maintenance = maintenance;
+  updateText($('#update-banner-message'), bannerMessage);
+  $('#update-banner-open').hidden = !state.catalog.admin;
+  renderUpdateProgress('#update-banner-progress', maintenance, status?.progress);
+
+  if (!state.catalog.admin) return;
+  const busy = Boolean(status?.busy || maintenance || updater.actionPending);
+  const controlsUnavailable = !status || status.supported === false || busy || Boolean(updater.statusError);
+  updateText($('#update-current-version'), status?.current_version || state.version || '—');
+  const channel = $('#update-channel');
+  channel.disabled = controlsUnavailable;
+  if (!updater.actionPending && status?.channel) channel.value = status.channel;
+  const message = updater.reconnecting ? reconnect : status?.message
+    || (status?.supported === false ? 'Установка обновлений на этом сервере недоступна.'
+      : status ? 'Проверьте наличие новой версии.' : 'Загружаем состояние обновления…');
+  const statusMessage = $('#update-status-message');
+  statusMessage.classList.toggle('file-issue', !updater.reconnecting && status?.phase === 'failed');
+  updateText(statusMessage, message);
+  renderUpdateProgress('#update-progress', busy, status?.progress);
+  const error = updater.actionError || (updater.reconnecting ? '' : updater.statusError) || '';
+  $('#update-error').hidden = !error;
+  updateText($('#update-error'), error);
+
+  $('#update-release').hidden = !release;
+  updateText($('#update-release-title'), release ? `${release.prerelease ? 'Предварительная версия' : 'Версия'} ${release.version}` : '');
+  const notes = $('#update-release-notes');
+  notes.hidden = !release?.notes;
+  updateText(notes, release?.notes || '');
+  $('#update-release-warning').hidden = status?.trusted === false || status?.supported === false;
+  $('#update-release-trust').hidden = status?.trusted !== false;
+  $('[data-action="update-check"]').disabled = controlsUnavailable;
+  const install = $('[data-action="update-install"]');
+  install.hidden = !release;
+  install.disabled = controlsUnavailable || status?.trusted === false;
+  const later = $('[data-action="update-later"]');
+  later.hidden = !offer;
+  later.disabled = controlsUnavailable;
+}
+
+function reloadAfterUpdate() {
+  if (updater.reloading) return;
+  updater.reloading = true;
+  if (updateDialog.open) sessionStorage.setItem('bonit-reopen-update', '1');
+  location.reload();
+}
+
+function acceptUpdateStatus(status) {
+  if (typeof status.current_version !== 'string' || typeof status.maintenance !== 'boolean') {
+    throw new Error('Сервер вернул неполное состояние обновления.');
+  }
+  const recovered = updater.awaitingRestart && (updateOutcomePhases.has(status.phase)
+    || ((updater.reconnecting || !state.workspaceReady) && !updateInstallPhases.has(status.phase)));
+  updater.status = status;
+  updater.statusError = '';
+  updater.reconnecting = false;
+  updater.awaitingRestart = status.maintenance;
+  renderUpdate();
+  if (!status.maintenance && (recovered || (state.version && status.current_version !== state.version))) reloadAfterUpdate();
+}
+
+async function pollUpdateStatus() {
+  if (updater.polling || updater.reloading) return;
+  clearTimeout(updater.timer);
+  updater.polling = true;
+  const revision = updater.revision;
+  const options = { keepPage: true, cache: 'no-store', signal: AbortSignal.timeout(6000) };
+  try {
+    if (updater.actionPending) return;
+    const status = await request('/api/update-status', undefined, options);
+    if (revision === updater.revision) acceptUpdateStatus(status);
+  } catch (error) {
+    if (revision !== updater.revision) return;
+    updater.statusError = 'Не удалось получить состояние обновления. Проверка повторится автоматически.';
+    if (updater.awaitingRestart || updateInstallPhases.has(updater.status?.phase)) {
+      updater.awaitingRestart = true;
+      updater.reconnecting = true;
+    }
+    renderUpdate();
+    if (!updater.status) return;
+    try {
+      const health = await request('/api/health', undefined, { ...options, signal: AbortSignal.timeout(6000) });
+      if (revision !== updater.revision || health.app !== 'bonit-report-intake' || health.maintenance || !health.version) return;
+      const newInstance = !state.instanceId || !health.instance_id || health.instance_id !== state.instanceId;
+      const statusUnavailableAfterRestart = updater.awaitingRestart && newInstance && (error.status === 404 || error.status === 401);
+      if (statusUnavailableAfterRestart || (state.version && health.version !== state.version)) reloadAfterUpdate();
+    } catch {
+      // Keep the last known progress until the server answers again.
+    }
+  } finally {
+    updater.polling = false;
+    if (!updater.reloading) updater.timer = setTimeout(pollUpdateStatus, updater.awaitingRestart ? 1200 : 2500);
+  }
+}
+
+function openUpdate() {
+  if (!state.catalog.admin) return;
+  if (dialog.open) {
+    dialog.close();
+    $('#settings').focus();
+  }
+  if (!updateDialog.open) updateDialog.showModal();
+  renderUpdate();
+  void pollUpdateStatus();
+}
+
+async function updateCommand(command, data = {}) {
+  if (!state.catalog.admin || updater.actionPending || updater.reloading) return;
+  updater.actionPending = true;
+  updater.actionError = '';
+  updater.revision += 1;
+  renderUpdate();
+  try {
+    const status = await request(`/api/admin/update/${command}`, data, { keepPage: true, signal: AbortSignal.timeout(15000) });
+    acceptUpdateStatus(status);
+  } catch (error) {
+    updater.actionError = error.status && error.message ? error.message : 'Не удалось завершить запрос к серверу. Проверьте состояние обновления.';
+  } finally {
+    updater.actionPending = false;
+    renderUpdate();
+    void pollUpdateStatus();
+  }
 }
 
 async function networkSettings() {
@@ -703,13 +1042,36 @@ function userForm(login) {
       ${option('admin', 'Администратор', user?.admin ? 'admin' : 'operator')}</select></label>
     <label class="check-label"><input type="checkbox" name="enabled" ${user?.enabled !== false ? 'checked' : ''}> Доступ разрешён</label>
     <label class="check-label"><input type="checkbox" name="all_regions" ${user?.all_regions ? 'checked' : ''}> Все регионы</label>
-    <label class="field">Регионы<select name="regions" multiple size="7">
-      ${Object.entries(state.catalog.regions).map(([code, name]) => option(code, `${code} — ${name}`,
-        user?.regions.includes(code) ? code : '')).join('')}</select></label>
+    <fieldset class="operator-regions">
+      <legend>Назначенные регионы <span class="count" data-region-count aria-live="polite"></span></legend>
+      ${field('Поиск по названию или коду', 'region_query', '', 'search')}
+      <div class="region-checklist">
+        ${Object.entries(state.catalog.regions).map(([code, name]) => `<label class="check-label">
+          <input type="checkbox" name="regions" value="${esc(code)}" ${user?.regions.includes(code) ? 'checked' : ''}>
+          <span>${esc(`${code} — ${name}`)}</span></label>`).join('')}
+        <p class="hint" data-region-empty hidden>По этому запросу регионов нет</p>
+      </div>
+    </fieldset>
     <label class="field">${user ? 'Новый пароль для сброса' : 'Пароль'}<input name="password" type="password" autocomplete="new-password" minlength="6" maxlength="256" ${user ? '' : 'required'}></label>`,
-    (data) => request('/api/admin/users', {...data, admin: data.role === 'admin', enabled: Boolean(data.enabled),
-      all_regions: Boolean(data.all_regions), regions: [...form.elements.regions.selectedOptions].map((item) => item.value)}),
+    (data) => request('/api/admin/users', {login: data.login, password: data.password,
+      admin: data.role === 'admin', enabled: Boolean(data.enabled), all_regions: form.elements.all_regions.checked,
+      regions: [...form.querySelectorAll('input[name="regions"]:checked')].map((item) => item.value)}),
     userList);
+  const fieldset = form.querySelector('.operator-regions');
+  const labels = [...fieldset.querySelectorAll('.check-label')];
+  const count = fieldset.querySelector('[data-region-count]');
+  function updateRegions() {
+    const admin = form.elements.role.value === 'admin';
+    form.elements.all_regions.disabled = admin;
+    fieldset.hidden = admin || form.elements.all_regions.checked;
+    count.textContent = form.querySelectorAll('input[name="regions"]:checked').length;
+  }
+  form.addEventListener('change', updateRegions);
+  form.elements.region_query.addEventListener('input', (event) => {
+    for (const label of labels) label.hidden = !regionMatches(label.textContent, event.target.value);
+    fieldset.querySelector('[data-region-empty]').hidden = labels.some((label) => !label.hidden);
+  });
+  updateRegions();
 }
 
 function changePassword() {
@@ -718,24 +1080,6 @@ function changePassword() {
     (data) => request('/api/account/password', data), async () => location.reload());
 }
 
-function renderHistory(progress) {
-  const panel = $('#history-progress');
-  panel.hidden = !progress;
-  if (!progress) return;
-  const active = ['search', 'run'].includes(progress.state);
-  const percent = progress.found === null ? null : progress.found ? Math.floor(100 * (progress.found - progress.remaining) / progress.found) : 100;
-  const title = active ? 'Загрузка писем за период' : progress.state === 'cancelled' ? 'Загрузка остановлена' : 'Загрузка за период завершена';
-  $('#history-summary').textContent = `${title} · ${progress.first} — ${progress.last}${percent === null ? '' : ` · ${percent}%`}`;
-  $('#history-counts').textContent = progress.found === null ? 'Поиск писем…' :
-    `Найдено: ${progress.found} · Импортировано: ${progress.imported} · Уже существуют: ${progress.skipped} · Ошибки: ${progress.errors} · Осталось: ${progress.remaining}`;
-  if (percent === null) $('#history-meter').removeAttribute('value');
-  else $('#history-meter').value = percent;
-  $('#history-stage').textContent = `${progress.stage} · ${Math.floor(progress.elapsed / 60)} мин ${progress.elapsed % 60} с`;
-  $('#history-cancel').hidden = !active || !state.catalog.admin;
-  $('#mail-history').disabled = active;
-}
-
-
 const actions = {
   'setup-mode': (mode) => {
     sessionStorage.setItem('bonit-setup-mode', mode);
@@ -743,13 +1087,18 @@ const actions = {
     $('#auth-panel').hidden = false;
     $('#auth-email').focus();
   },
-  'admin-mail': () => adminMenu('Почта', [['Подключить или сменить почту', 'admin-mail-connect'], ['Папки и расписание', 'admin-mail-settings']]),
+  'admin-mail': () => adminMenu('Почта', [['Подключить или сменить почту', 'admin-mail-connect'], ['Папка почты и отчётный год', 'admin-mail-settings']]),
   'admin-mail-connect': mailConnection,
   'admin-mail-settings': () => settings(false, 'mail'),
   'admin-storage': () => settings(),
   'admin-network': networkSettings,
   'admin-users': userList,
   'admin-user-edit': userForm,
+  'admin-update': openUpdate,
+  'update-close': () => updateDialog.close(),
+  'update-check': () => updateCommand('check'),
+  'update-install': () => updater.status?.available && updateCommand('install', { version: updater.status.available.version }),
+  'update-later': () => updater.status?.available && updateCommand('later', { version: updater.status.available.version }),
   'admin-diagnostics': async () => {
     const data = await request('/api/admin/diagnostics');
     $('#dialog-content').innerHTML = `<div class="dialog-head"><h2>Технические ошибки</h2>${button('Закрыть', 'close')}</div>
@@ -829,6 +1178,33 @@ const actions = {
   },
   letter: (id) => openLetter(id, true),
   back: () => { workspace.classList.remove('show-letter'); queue.querySelector('[aria-current=true]')?.focus(); },
+  'queue-view': (view) => {
+    if (workspace.dataset.view === view) return;
+    workspace.dataset.view = view;
+    state.fileView = null;
+    workspace.classList.remove('show-letter');
+    for (const control of document.querySelectorAll('[data-action="queue-view"]')) {
+      control.setAttribute('aria-pressed', control.dataset.id === view);
+    }
+    renderQueue();
+    if (state.letter) renderLetter(true);
+  },
+  'file-view': (view) => {
+    if (!state.letter || (state.fileView || workspace.dataset.view) === view) return;
+    state.fileView = view;
+    renderLetter(true);
+    letterPanel.querySelector('[data-action="file-view"][aria-pressed="true"]').focus();
+  },
+  unassigned: () => {
+    const regionFilter = $('#region-filter');
+    const active = regionFilter.value === 'unknown';
+    regionFilter.value = active ? 'all' : 'unknown';
+    if (!active) {
+      $('#status').value = 'all';
+      $('#search').value = '';
+    }
+    return showFirstVisibleLetter();
+  },
   filter: (id) => { $('#status').value = id; renderQueue(); $(`.metric[data-id="${id}"]`)?.focus(); },
   close: () => dialog.close(),
   import: () => pick(true),
@@ -838,14 +1214,15 @@ const actions = {
     const row = state.letter;
     const entries = Object.entries(state.catalog.regions).sort((a, b) => a[1].localeCompare(b[1], 'ru'));
     if (row.region && !state.catalog.regions[row.region]) entries.push([row.region, row.region_name || row.region]);
-    const regionFilter = (query) => {
-      const terms = query.toLowerCase().replaceAll('ё', 'е').trim().split(/\s+/);
-      return entries.filter(([code, name]) => terms.every((term) => `${code} ${name}`.toLowerCase().replaceAll('ё', 'е').includes(term)));
-    };
+    const regionFilter = (query) => entries.filter(([code, name]) => regionMatches(`${code} ${name}`, query));
     const regionOptions = (items, value) => option('', 'Выберите регион', value) +
       items.map(([code, name]) => option(code, `${code} — ${name}`, value)).join('');
     const form = formDialog('Регион и отчётный год', `${field('Поиск по названию или коду', 'region_query', '', 'search')}<label class="field">Регион<select name="region" required>${regionOptions(entries, row.region)}</select></label>${yearField(row.period, state.catalog.default_period)}`,
-      (data) => mutate('region', { ...data, previous: [row.region, row.period] }, 'Регион подтверждён'));
+      (data) => {
+        if (state.letter?.id !== row.id) throw new Error('Письмо вышло из очереди. Откройте актуальную карточку.');
+        return mutate('region', { ...data, previous: [row.region, row.period] }, row.region ? 'Регион подтверждён' : 'Письмо передано в регион');
+      },
+      async () => { if ($('#region-filter').value === 'unknown') $('#show-unassigned').focus(); });
     form.elements.region_query.addEventListener('input', (event) => {
       const select = form.elements.region;
       select.innerHTML = regionOptions(regionFilter(event.target.value), select.value);
@@ -884,11 +1261,57 @@ document.addEventListener('click', (event) => {
   const trigger = event.target.closest('button[data-action]');
   if (trigger && actions[trigger.dataset.action]) Promise.resolve().then(() => actions[trigger.dataset.action](trigger.dataset.id)).catch((error) => notice(error.message, true));
 });
+queue.addEventListener('click', (event) => {
+  const row = event.target.closest('tr[data-letter]');
+  if (row && !event.target.closest('button')) row.querySelector('button').click();
+});
+
+let paneDrag;
+const paneMinimum = Number(letterSplitter.getAttribute('aria-valuemin'));
+const paneMaximum = Number(letterSplitter.getAttribute('aria-valuemax'));
+const paneWidth = () => Number(letterSplitter.getAttribute('aria-valuenow'));
+
+function resizeLetterPanes(percent) {
+  const width = Math.min(paneMaximum, Math.max(paneMinimum, Math.round(percent)));
+  workspace.style.setProperty('--letter-queue-width', `${width}%`);
+  letterSplitter.setAttribute('aria-valuenow', width);
+}
+
+letterSplitter.addEventListener('pointerdown', (event) => {
+  if (event.button !== 0 || paneDrag) return;
+  event.preventDefault();
+  letterSplitter.setPointerCapture(event.pointerId);
+  paneDrag = { id: event.pointerId, x: event.clientX, width: paneWidth() };
+  workspace.classList.add('resizing-panes');
+});
+letterSplitter.addEventListener('pointermove', (event) => {
+  if (event.pointerId !== paneDrag?.id) return;
+  resizeLetterPanes(paneDrag.width + 100 * (event.clientX - paneDrag.x) / workspace.clientWidth);
+});
+letterSplitter.addEventListener('lostpointercapture', (event) => {
+  if (event.pointerId !== paneDrag?.id) return;
+  paneDrag = null;
+  workspace.classList.remove('resizing-panes');
+});
+letterSplitter.addEventListener('keydown', (event) => {
+  const widths = { ArrowLeft: paneWidth() - 2, ArrowRight: paneWidth() + 2, Home: paneMinimum, End: paneMaximum };
+  if (!Object.hasOwn(widths, event.key)) return;
+  event.preventDefault();
+  resizeLetterPanes(widths[event.key]);
+});
+
 $('#search').addEventListener('input', renderQueue);
 $('#status').addEventListener('change', renderQueue);
 $('#region-filter').addEventListener('change', renderQueue);
+$('#completeness-year').addEventListener('change', renderCompleteness);
+$('#completeness-search').addEventListener('input', filterCompletenessRegions);
+$('#completeness-search').addEventListener('change', openMatchedCompletenessRegion);
+$('#completeness-search').addEventListener('keydown', (event) => {
+  if (event.key === 'Enter') openMatchedCompletenessRegion();
+});
 $('#import').addEventListener('click', () => pick(true));
 $('#settings').addEventListener('click', () => adminMenu());
+$('#update-channel').addEventListener('change', (event) => updateCommand('channel', { channel: event.target.value }));
 $('#account-password').addEventListener('click', changePassword);
 $('#setup-connect').addEventListener('submit', (event) => {
   event.preventDefault();
@@ -899,12 +1322,6 @@ $('#setup-connect').addEventListener('submit', (event) => {
   } catch (error) {
     notice(error.message, true);
   }
-});
-$('#history-cancel').addEventListener('click', async () => {
-  try {
-    await request('/api/admin/history-cancel', {});
-    await pollWorkspace();
-  } catch (error) { notice(error.message, true); }
 });
 $('#mail-indicator').addEventListener('click', async () => {
   try { await mailConnection(); }
@@ -919,14 +1336,7 @@ $('#check').addEventListener('click', async () => {
     if (state.mailStatus === 'idle' && state.catalog.admin) { await mailConnection(); return; }
     if (state.mailStatus === 'choose-folder' && state.catalog.admin) { await settings(true); return; }
     await request('/api/mail-check', {});
-    setTimeout(() => updateMailStatus(true).catch((error) => notice(error.message, true)), 350);
-  } catch (error) { notice(error.message, true); }
-});
-$('#mail-history').addEventListener('click', async () => {
-  try {
-    if (state.mailStatus === 'idle' && state.catalog.admin) { await mailConnection(); return; }
-    if (state.mailStatus === 'choose-folder' && state.catalog.admin) { await settings(true); return; }
-    mailHistory();
+    await updateMailStatus(true);
   } catch (error) { notice(error.message, true); }
 });
 letterPanel.addEventListener('change', (event) => {
@@ -969,11 +1379,19 @@ async function pollWorkspace() {
   clearTimeout(pollTimer);
   pollRunning = true;
   try {
-    const [progress, ...other] = await Promise.allSettled([request('/api/mail-progress'), updateMailStatus(), loadInbox()]);
-    if (progress.status === 'fulfilled') renderHistory(progress.value);
-    if ([progress, ...other].some((entry) => entry.status === 'rejected')) throw new Error('Сервер недоступен');
+    if (updater.awaitingRestart || updater.reloading) return;
+    const updates = [updateMailStatus()];
+    if (!completenessPage) updates.push(loadInbox());
+    const results = await Promise.allSettled(updates);
+    if (results.some((entry) => entry.status === 'rejected')) throw new Error('Сервер недоступен');
     const listed = state.inbox.find((row) => row.id === state.letter?.id);
-    if (listed && listed.revision !== state.letter.revision) await openLetter(listed.id, false, true);
+    if (state.letter && state.target === state.letter.id) {
+      if (!listed || (!state.letter.region && listed.region && $('#region-filter').value === 'unknown')) {
+        await showFirstVisibleLetter();
+      } else if (listed.revision !== state.letter.revision) {
+        await openLetter(listed.id, false, true);
+      }
+    }
   } catch {
     $('#mail-indicator').title = 'Сервер недоступен';
   } finally {
@@ -984,6 +1402,8 @@ async function pollWorkspace() {
 
 async function start() {
   const session = await request('/api/session');
+  state.version = session.version;
+  state.instanceId = session.instance_id;
   $('#app-version').textContent = session.version || '';
   if (!session.user) {
     const form = $('#auth-form');
@@ -1026,16 +1446,39 @@ async function start() {
   state.user = session.user;
   $('#account-name').title = session.user;
   $('#account-actions').hidden = false;
+  $('#inbox-page').hidden = completenessPage;
+  $('#completeness-page').hidden = !completenessPage;
+  $(completenessPage ? '#completeness-nav' : '#inbox-nav').setAttribute('aria-current', 'page');
   $('#application').hidden = false;
-  [state.catalog] = await Promise.all([request('/api/catalog'), loadInbox()]);
+  void pollUpdateStatus();
+  [state.catalog] = await Promise.all([request('/api/catalog'), completenessPage ? null : loadInbox()]);
   $('#mail-indicator').disabled = !state.catalog.admin;
-  for (const selector of ['#settings', '#import', '#mail-history']) $(selector).hidden = !state.catalog.admin;
+  for (const selector of ['#settings', '#import']) $(selector).hidden = !state.catalog.admin;
   $('#check').hidden = false;
+  renderUpdate();
+  const reopenUpdate = sessionStorage.getItem('bonit-reopen-update');
+  sessionStorage.removeItem('bonit-reopen-update');
+  if (reopenUpdate && state.catalog.admin) openUpdate();
   const setupMode = sessionStorage.getItem('bonit-setup-mode');
   sessionStorage.removeItem('bonit-setup-mode');
   if (state.catalog.admin && setupMode === 'server') await networkSettings();
   if (state.catalog.admin && setupMode === 'local') await settings();
-  await openLetter(visibleLetters()[0]?.id);
+  if (completenessPage) {
+    document.title = 'Наполняемость — Приём отчётности';
+    const { periods } = await request('/api/completeness');
+    const currentPeriod = periods[0];
+    $('#completeness-year').innerHTML = periods.map((period) => option(period, period, currentPeriod)).join('');
+    renderCompleteness();
+  } else {
+    renderInboxRegions();
+    const linkedLetter = new URLSearchParams(location.search).get('letter') || '';
+    if (/^[a-f0-9]{32}$/.test(linkedLetter)) {
+      await openLetter(linkedLetter, true).catch((error) => notice(error.message, true));
+    } else {
+      await showFirstVisibleLetter();
+    }
+  }
+  state.workspaceReady = true;
   await pollWorkspace();
 }
 start().catch((error) => { letterPanel.setAttribute('aria-busy', 'false'); notice(error.message, true); });
