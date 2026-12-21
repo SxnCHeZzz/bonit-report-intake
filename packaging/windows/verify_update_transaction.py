@@ -87,8 +87,11 @@ def stop_fixture_app(executable, env):
     powershell = Path(env['SYSTEMROOT']) / 'System32' / 'WindowsPowerShell' / 'v1.0' / 'powershell.exe'
     command = """
         $ErrorActionPreference = 'Stop'
-        Get-Process -Name Bonit -ErrorAction SilentlyContinue |
-            Where-Object Path -eq $env:BONIT_SMOKE_EXECUTABLE |
+        # The finally block also runs after the fixture has already stopped.
+        # A missing -Name match makes powershell.exe exit 1 even with SilentlyContinue.
+        Get-Process | Where-Object {
+            $_.ProcessName -eq 'Bonit' -and $_.Path -eq $env:BONIT_SMOKE_EXECUTABLE
+        } |
             ForEach-Object {
                 $_.Kill()
                 if (-not $_.WaitForExit(15000)) { throw 'Bonit fixture server did not stop' }
