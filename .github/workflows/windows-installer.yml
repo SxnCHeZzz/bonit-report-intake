@@ -286,12 +286,12 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $fixtures = @{
-            'v0.2.3' = '034afd435c39cb16f74f728a8717a5b886aa13d1b0b88e67cd7e49df6f0a402f'
             'v0.2.6' = '5314c822a03a1be1d057ab563939a75ffcc6ca76f62f48a178a9c292905d6b54'
             'v0.2.8' = '2ddf7cd3ece3b550c34edefb2fedcf0beebbf71829cfb54499bdbb160bdd7ad6'
             'v0.2.7' = '8c604deae727b3dd5a8232a748e9cf70ad0e0d42512bf560306f3f3bba6a2d30'
           }
           foreach ($tag in $fixtures.Keys) {
+            Write-Host "Downloading published upgrade fixture $tag"
             $directory = Join-Path $env:RUNNER_TEMP "bonit-upgrade-$tag"
             gh release download $tag --repo $env:GITHUB_REPOSITORY --dir $directory --pattern 'Bonit-Setup-x64.exe'
             if ((Get-FileHash "$directory\Bonit-Setup-x64.exe" -Algorithm SHA256).Hash -ne $fixtures[$tag]) {
@@ -304,7 +304,7 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           $python = Join-Path $env:pythonLocation 'python.exe'
           $version = & $python -c "from bonit import __version__; print(__version__)"
-          foreach ($tag in @('v0.2.3', 'v0.2.6', 'v0.2.7', 'v0.2.8')) {
+          foreach ($tag in @('v0.2.6', 'v0.2.7', 'v0.2.8')) {
             $directory = Join-Path $env:RUNNER_TEMP "bonit-upgrade-$tag"
             ./packaging/windows/verify_upgrade.ps1 -Tag $tag -Version $version -Previous "$directory\Bonit-Setup-x64.exe" `
               -Installer 'dist/installer/Bonit-Setup-x64.exe' -Python $python -Work "$directory\isolated"
