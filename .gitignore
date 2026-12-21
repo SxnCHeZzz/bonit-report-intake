@@ -64,3 +64,6 @@ accounts*.json
 /dist/
 /Bonit.spec
 /Приём отчётности.app/
+!/tests/test_scanner.py
+/scanner/bin/
+/scanner/obj/

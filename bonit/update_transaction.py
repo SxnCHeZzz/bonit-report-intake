@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
@@ -68,7 +69,9 @@ def job_directory(data, ident):
 
 
 def protected_path(path):
-    if path.is_symlink() or path.is_junction():
+    # Python 3.11 lacks Path.is_junction(). Refuse all Windows reparse points,
+    # including directory junctions, without following the path.
+    if path.is_symlink() or (os.name == 'nt' and path.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT):
         raise ValueError(f'В путях обновления обнаружена ссылка: {path}')
     return path
 

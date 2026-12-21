@@ -28,8 +28,8 @@ from bonit.layout import extended_windows_path
 from bonit.model import MARKER, Register, effective_format, safe_name
 from bonit.register_export import atomic_output, export_csv, publish_snapshot
 from bonit.rules import classify, reporting_period, suggested_region
-from bonit.web import SCHEMA, Handler, OperatorRegister, Workspace, diagnostics
-from bonit.web_accounts import load_accounts, new_hash
+from bonit.web import SCHEMA, Handler, OperatorRegister, Workspace, detail, diagnostics
+from bonit.web_accounts import Operator, load_accounts, new_hash
 from bonit.web_completeness import periods, region_files, set_online_receipt
 from bonit.web_registry import RegistryLocation, migrate_registry
 
@@ -484,6 +484,54 @@ class RegistryStabilityTests(unittest.TestCase):
                              ('email', 'old date'))
             self.assertEqual(db.execute('PRAGMA foreign_key_check').fetchall(), [])
 
+    def test_information_letter_requires_file_categories_and_records_operators(self):
+        location = self.open_location()
+        first_actor = Operator('first', frozenset({'12'}), full_name='Иванов Иван Иванович')
+        second_actor = Operator('second', frozenset({'12'}), full_name='Петров Пётр Петрович')
+
+        def open_operator(actor):
+            return closing(OperatorRegister(self.profile, self.documents, actor, database=location.database,
+                                            expected_identity=location.identity, local_database=True,
+                                            regional_storage=True, storage_guard=location.guard_storage))
+
+        with open_operator(first_actor) as register:
+            ident = register.ingest(message(b'first', b'second'), 'eml:information', region='12', period='2025')
+            _, first, second = register.detail(ident, classify=False)[1]
+            # Reproduce an informational letter closed by the previous version.
+            with register.db:
+                register.db.execute('UPDATE emails SET region_confirmed=1 WHERE id=?', (ident,))
+                register.db.execute('INSERT INTO web_letters VALUES (?,1,1)', (ident,))
+            register.db.executescript(SCHEMA)
+            row = detail(register, ident)
+            self.assertTrue(row['informational'])
+            self.assertFalse(row['completed'])
+            self.assertEqual(register.db.execute('SELECT completed FROM web_letters WHERE email_id=?', (ident,)).fetchone()[0], 0)
+            with self.assertRaises(ValueError):
+                Handler.complete_letter(None, register, row)
+            register.edit(first['id'], 'Информация', '', '', '', web=True)
+            register.accept(first['id'])
+            register.edit(second['id'], 'Информация', '', '', '', web=True)
+
+        with open_operator(second_actor) as register:
+            Handler.complete_letter(None, register, detail(register, ident))
+            row = detail(register, ident, include_audit=True)
+            self.assertTrue(row['informational'])
+            self.assertTrue(row['completed'])
+            self.assertEqual(row['approval']['operator'], 'second')
+            self.assertEqual(row['approval']['full_name'], second_actor.full_name)
+            self.assertTrue(row['approval']['created'])
+            files = {file['id']: file for file in row['files'] if file['document']}
+            self.assertEqual(files[first['id']]['approval']['operator'], 'first')
+            self.assertEqual(files[first['id']]['approval']['full_name'], first_actor.full_name)
+            self.assertEqual(files[first['id']]['last_change']['full_name'], first_actor.full_name)
+            self.assertEqual(files[second['id']]['approval']['operator'], 'second')
+            self.assertEqual({file['review'] for file in files.values()}, {'accepted'})
+            self.assertEqual({file['kind'] for file in files.values()}, {'Информация'})
+            regional = region_files(register.db, '12', '2025')['files']
+            self.assertEqual({file['id'] for file in regional if file.get('kind') == 'Информация'}, set(files))
+            self.assertFalse(any(file.get('kind') == 'Информация'
+                                 for file in region_files(register.db, '13', '2025')['files']))
+
     def test_complete_confirms_ready_documents_without_partial_acceptance(self):
         salt, digest = new_hash('fixture-password')
         actor = 'operator@example.test'
@@ -566,7 +614,15 @@ class RegistryStabilityTests(unittest.TestCase):
         operator = access.sign_in('operator', 'abcdef')
         self.assertTrue(operator.sees('12'))
         self.assertFalse(operator.sees('13'))
+        self.assertTrue(operator.needs_profile)
         token, _ = access.issue(operator, False)
+        with self.assertRaises(ValueError):
+            access.set_full_name('operator', 'Иванов')
+        access.set_full_name('operator', ' Иванов   Иван Иванович ')
+        self.assertFalse(access.operator(token).needs_profile)
+        self.assertEqual(access.operator(token).full_name, 'Иванов Иван Иванович')
+        with self.assertRaises(ValueError):
+            access.set_full_name('operator', 'Петров Пётр')
         access.save_user({**args, 'password': '', 'all_regions': True}, {'12'})
         self.assertIsNone(access.operator(token))
         self.assertTrue(access.sign_in('operator', 'abcdef').sees('13'))
@@ -577,7 +633,8 @@ class RegistryStabilityTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'последнего администратора'):
             access.save_user({**args, 'login': admin.name, 'enabled': False}, {'12'})
         access.save_user({**args, 'password': ''}, {'12'})
-        self.assertIsNotNone(SessionStore(self.profile, None).sign_in('operator', 'uvwxyz'))
+        restored = SessionStore(self.profile, None).sign_in('operator', 'uvwxyz')
+        self.assertEqual(restored.full_name, 'Иванов Иван Иванович')
 
     def test_full_mail_scan_skips_registry_sources_and_retries_missing_mail(self):
         from bonit import web_mail
@@ -778,6 +835,18 @@ class RegistryStabilityTests(unittest.TestCase):
                         return response.code, response.read()
 
                 self.assertEqual(request('/api/login', {'email': login, 'password': settings['password']})[0], 200)
+                self.assertTrue(json.loads(request('/api/session')[1])['needs_profile'])
+                self.assertEqual(request('/api/inbox')[0], 403)
+                self.assertEqual(request('/api/account/profile', {'full_name': 'Имя'})[0], 400)
+                name = 'Иванов Иван Иванович' if login == 'assigned' else 'Петров Пётр Петрович'
+                self.assertEqual(request('/api/account/profile', {'full_name': name, 'login': 'audit@example.test'})[0], 200)
+                profile = json.loads(request('/api/session')[1])
+                self.assertFalse(profile['needs_profile'])
+                self.assertEqual(profile['full_name'], name)
+                self.assertEqual(request('/api/account/profile', {'full_name': 'Другой Оператор'})[0], 400)
+                self.assertEqual(request('/api/logout', {})[0], 200)
+                self.assertEqual(request('/api/login', {'email': login, 'password': settings['password']})[0], 200)
+                self.assertFalse(json.loads(request('/api/session')[1])['needs_profile'])
                 return request
 
             assigned = client('assigned', ['12', '14'])
@@ -801,6 +870,10 @@ class RegistryStabilityTests(unittest.TestCase):
             self.assertEqual(assigned(endpoint + '/region', {**update, 'region': '14'})[0], 200)
             card = json.loads(assigned(endpoint)[1])
             self.assertEqual(card['region'], '14')
+            self.assertNotIn('last_change', card)
+            admin_card = json.loads(admin(endpoint)[1])
+            self.assertEqual(admin_card['last_change']['operator'], 'assigned')
+            self.assertEqual(admin_card['last_change']['full_name'], 'Иванов Иван Иванович')
             self.assertEqual(assigned(endpoint + '/region',
                 {**update, 'revision': card['revision'], 'previous': ['14', '2025'], 'region': ''})[0], 403)
             self.assertEqual(other(endpoint)[0], 404)
@@ -808,6 +881,32 @@ class RegistryStabilityTests(unittest.TestCase):
             self.assertNotIn(letter.encode(), other('/api/inbox')[1])
             self.assertNotIn(letter.encode(), other('/api/email-registry.csv')[1])
             self.assertNotIn(file['id'].encode(), other('/api/file-registry.csv')[1])
+            card = json.loads(assigned(endpoint)[1])
+            document = next(item for item in card['files'] if item['id'] == file['id'])
+            self.assertEqual(assigned(endpoint + '/file', {
+                'revision': card['revision'], 'id': file['id'], 'operation': 'edit',
+                'previous': [document['kind'], document['direction'], document['qualifier']],
+                'kind': 'Информация', 'direction': ''})[0], 200)
+            card = json.loads(assigned(endpoint)[1])
+            self.assertEqual(assigned(endpoint + '/complete', {'revision': card['revision']})[0], 200)
+            card = json.loads(assigned(endpoint)[1])
+            self.assertTrue(card['completed'])
+            self.assertNotIn('approval', card)
+            self.assertNotIn('last_change', card)
+            document = next(item for item in card['files'] if item['id'] == file['id'])
+            self.assertEqual(document['review'], 'accepted')
+            self.assertNotIn('approval', document)
+            self.assertNotIn('last_change', document)
+            admin_card = json.loads(admin(endpoint)[1])
+            self.assertEqual(admin_card['approval']['full_name'], 'Иванов Иван Иванович')
+            document = next(item for item in admin_card['files'] if item['id'] == file['id'])
+            self.assertEqual(document['approval']['full_name'], 'Иванов Иван Иванович')
+            self.assertEqual(document['last_change']['full_name'], 'Иванов Иван Иванович')
+            with server.lock, server.register() as register:
+                payload = json.loads(register.db.execute(
+                    "SELECT payload FROM audit WHERE event='Письмо обработано' AND object_id=?", (letter,)).fetchone()[0])
+                self.assertEqual(payload['оператор'], 'assigned')
+                self.assertEqual(payload['ФИО'], 'Иванов Иван Иванович')
 
     def test_confirmed_mail_recovers_from_original_after_interruption(self):
         raw = message()

@@ -4,14 +4,16 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Приём отчётности</title>
-  <link rel="icon" href="/favicon.ico?v=2" type="image/vnd.microsoft.icon">
+  <link rel="icon" href="/favicon.ico?v=3" type="image/vnd.microsoft.icon">
   <script src="/theme.js"></script>
   <link rel="stylesheet" href="/app.css">
+  <script src="/scan_sheet.js" defer></script>
+  <script src="/scans.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
   <header class="topbar">
-    <a class="brand" href="/" aria-label="Приём отчётности — входящие"><span class="brand-mark" aria-hidden="true">▤</span><strong>Приём отчётности</strong><small id="app-version"></small></a>
+    <a class="brand" href="/" aria-label="Приём отчётности — входящие"><img class="brand-mark" src="/favicon.ico?v=3" alt=""><strong>Приём отчётности</strong><small id="app-version"></small></a>
     <div class="top-actions" id="account-actions" hidden>
       <button class="connection" id="mail-indicator" type="button" disabled><i aria-hidden="true"></i><span>Локальный реестр</span></button>
       <button class="button quiet" id="settings" type="button" hidden><span aria-hidden="true">⚙</span> Администрирование</button>
@@ -20,28 +22,42 @@
       <button class="button quiet" id="logout" type="button">Выйти</button>
     </div>
   </header>
-  <section class="auth-panel" id="setup-panel" hidden>
+  <section class="auth-panel" id="auth-panel" aria-labelledby="auth-title" hidden>
     <div class="auth-card">
-      <h1>Начало работы</h1>
-      <button class="button secondary" type="button" data-action="setup-mode" data-id="local">Работать на этом компьютере</button>
-      <button class="button secondary" type="button" data-action="setup-mode" data-id="server">Настроить сервер для операторов</button>
-      <form id="setup-connect">
-        <label class="field">Адрес существующего сервера<input name="address" type="url" required placeholder="https://intake.office.example:8765/"></label>
-        <button class="button quiet" type="submit">Подключиться к существующему серверу</button>
+      <form id="auth-form">
+        <div>
+          <h1 id="auth-title">Войдите в аккаунт</h1>
+          <p id="auth-description">Введите свой логин и пароль Bonit.</p>
+        </div>
+        <label class="field"><span id="auth-login-label">Логин или рабочая почта</span><input id="auth-email" name="email" type="text" autocomplete="username" autocapitalize="none" maxlength="254" required></label>
+        <label class="field">Пароль<input id="auth-password" name="password" type="password" autocomplete="current-password" maxlength="256" required></label>
+        <label class="check-label" id="auth-network" hidden><input type="checkbox" name="network"> Настроить сервер для операторов</label>
+        <label class="check-label"><input type="checkbox" name="remember" checked> Запомнить вход на этом устройстве</label>
+        <p class="file-issue" id="auth-error" role="alert" hidden></p>
+        <button class="button primary" type="submit" id="auth-submit">Войти</button>
       </form>
+      <details class="auth-connect" id="auth-connect" hidden>
+        <summary>Подключиться к существующему серверу</summary>
+        <form id="setup-connect">
+          <label class="field">Адрес сервера<input name="address" type="url" required placeholder="https://intake.office.example:8765/"></label>
+          <button class="button secondary" type="submit">Подключиться</button>
+        </form>
+      </details>
     </div>
   </section>
-  <section class="auth-panel" id="auth-panel"  aria-labelledby="auth-title" hidden>
-    <form id="auth-form" class="auth-card">
+  <section class="auth-panel" id="profile-panel" aria-labelledby="profile-title" hidden>
+    <form class="auth-card" id="profile-form">
       <div>
-        <h1 id="auth-title">Войдите в реестр</h1>
-        <p id="auth-description">Введите рабочую почту и пароль.</p>
+        <h1 id="profile-title">Укажите ФИО</h1>
+        <p>Ваше имя будет указано в журнале обработки писем и файлов.</p>
+        <p id="profile-login"></p>
       </div>
-      <label class="field">Рабочая почта<input id="auth-email" name="email" type="text" inputmode="email" autocomplete="username" autocapitalize="none" maxlength="254" required placeholder="name@example.ru"></label>
-      <label class="field">Пароль<input id="auth-password" name="password" type="password" autocomplete="current-password" maxlength="256" required></label>
-      <label class="check-label"><input type="checkbox" name="remember" checked> Запомнить вход на этом устройстве</label>
-      <p class="file-issue" id="auth-error" role="alert" hidden></p>
-      <button class="button primary" type="submit" id="auth-submit">Войти</button>
+      <label class="field">Фамилия, имя, отчество (при наличии)
+        <input id="profile-name" name="full_name" autocomplete="name" maxlength="150" required placeholder="Иванов Иван Иванович">
+      </label>
+      <p class="file-issue" id="profile-error" role="alert" hidden></p>
+      <button class="button primary" type="submit" id="profile-submit">Сохранить и продолжить</button>
+      <button class="button secondary" type="button" id="profile-logout">Выйти</button>
     </form>
   </section>
   <main id="application" hidden>
@@ -54,9 +70,11 @@
     </div>
     <nav class="page-nav" aria-label="Разделы">
       <a class="button secondary" id="inbox-nav" href="/">Входящие</a>
+      <a class="button secondary" id="scans-nav" href="/scans">Сканирование БД</a>
       <a class="button secondary" id="completeness-nav" href="/completeness">Наполняемость</a>
       <button class="button secondary theme-toggle" id="theme-toggle" type="button" aria-haspopup="dialog" aria-controls="theme-dialog">Тема</button>
     </nav>
+    <section id="scans-page" hidden></section>
     <div id="inbox-page" hidden>
     <section class="heading" aria-labelledby="page-title">
       <div><h1 id="page-title">Входящие</h1><p>Письма, вложения и документы по регионам</p></div>

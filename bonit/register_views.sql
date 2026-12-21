@@ -11,7 +11,7 @@ SELECT e.id AS email_id, e.sender, e.subject, NULLIF(e.received,'') AS received,
          WHEN EXISTS (SELECT 1 FROM links l WHERE l.email_id=e.id AND l.status<>'ignored'
               AND NOT EXISTS (SELECT 1 FROM web_link_confirmations c WHERE c.link_id=l.id)) THEN 'cloud'
          WHEN NOT e.region_confirmed OR e.region='' OR e.period='' THEN 'region'
-         WHEN NOT COALESCE(w.informational,0) AND EXISTS (SELECT 1 FROM files f WHERE f.email_id=e.id
+         WHEN EXISTS (SELECT 1 FROM files f WHERE f.email_id=e.id
               AND f.review='pending' AND f.kind<>'Служебный файл' AND f.archive_state='' AND f.source<>'original' AND f.file_format<>'.eml') THEN 'review'
          WHEN COALESCE(w.completed,0)=1 THEN 'done'
          ELSE 'review'
@@ -44,3 +44,9 @@ CREATE TRIGGER IF NOT EXISTS web_link_confirm_revision AFTER INSERT ON web_link_
 BEGIN UPDATE emails SET revision=revision+1 WHERE id=(SELECT email_id FROM links WHERE id=NEW.link_id); END;
 CREATE TRIGGER IF NOT EXISTS web_link_reopen_revision AFTER DELETE ON web_link_confirmations
 BEGIN UPDATE emails SET revision=revision+1 WHERE id=(SELECT email_id FROM links WHERE id=OLD.link_id); END;
+
+-- Previously informational letters could be completed with unreviewed attachments.
+UPDATE web_letters SET completed=0 WHERE informational=1 AND completed=1
+ AND EXISTS (SELECT 1 FROM files f WHERE f.email_id=web_letters.email_id
+     AND f.review='pending' AND f.kind<>'Служебный файл' AND f.archive_state=''
+     AND f.source<>'original' AND f.file_format<>'.eml');

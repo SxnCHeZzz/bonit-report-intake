@@ -7,6 +7,7 @@ const workspace = $('.workspace');
 const letterSplitter = $('#letter-splitter');
 const dialog = $('#dialog');
 const picker = $('#picker');
+const scansPage = location.pathname === '/scans';
 const completenessPage = location.pathname === '/completeness';
 const state = { inbox: [], letter: null, target: null, catalog: {}, mailStatus: '' };
 const updater = { status: null, revision: 0 };
@@ -30,6 +31,28 @@ const regionMatches = (label, query) => regionSearchText(query).trim().split(/\s
 function formatMailDate(value, formatter) {
   const date = new Date(value?.replace(/^(\d+)-([A-Za-z]+)-(\d+) /, '$1 $2 $3 '));
   return Number.isNaN(date.getTime()) ? '' : formatter.format(date);
+}
+
+function approvalLabel(approval, action) {
+  if (!approval) return '';
+  const date = formatMailDate(approval.created?.replace(' ', 'T') + 'Z', fullDateFormatter);
+  const actor = approval.full_name ? `${approval.full_name} (${approval.operator})` : approval.operator;
+  return [action, actor || 'Исполнитель не указан', date].filter(Boolean).join(' · ');
+}
+
+function approvalBlock(approval, title, compact = false) {
+  if (!approval) return '';
+  const date = formatMailDate(approval.created?.replace(' ', 'T') + 'Z', fullDateFormatter);
+  const actor = approval.full_name || approval.operator || 'Исполнитель не указан';
+  return `<div class="approval-card${compact ? ' approval-card-compact' : ''}">
+    <span class="approval-mark" aria-hidden="true">✓</span>
+    <div class="approval-person">
+      <span class="approval-label">${esc(title)}</span>
+      <strong class="approval-name">${esc(actor)}</strong>
+      ${approval.full_name && approval.operator ? `<span class="approval-login">${esc(approval.operator)}</span>` : ''}
+    </div>
+    ${date ? `<div class="approval-time"><span>Дата и время (МСК)</span><strong>${esc(date)}</strong></div>` : ''}
+  </div>`;
 }
 
 function displayDate(row, formatter, label = false) {
@@ -233,6 +256,9 @@ function fileRow(file, attention = false) {
   return `<div class="file-row${attention ? ' needs-attention' : ''}">
     <div class="object"><div class="object-copy">
       <strong>${esc(file.name)}</strong><small>${esc(metadata.filter(Boolean).join(' · '))}</small>
+      ${stored && file.scan ? `<a href="/scans?file=${esc(file.id)}">ScanFDB · ${esc(file.scan)} →</a>` : ''}
+      ${approvalBlock(file.approval, 'Подтвердил файл', true)}
+      ${file.last_change ? `<small>${esc(approvalLabel(file.last_change, file.last_change.event))}</small>` : ''}
       ${file.relative_name?.includes('/') ? `<small>${esc(file.relative_name)}</small>` : ''}
       ${problem ? `<small class="file-issue">${esc(problem)}</small>` : ''}
     </div></div>
@@ -313,7 +339,7 @@ function letterFiles(row, attention, expanded, preserve, tableView) {
     ${linked ? `<section><h3>Файлы по ссылкам</h3>${linked}</section>` : ''}
     <section><h3>Документы</h3>${upload}
       ${documentGroup('Требуют внимания', attentionFiles, true)}
-      ${documentGroup(row.informational ? 'Документы письма' : 'Готовы к подтверждению', ready)}
+      ${documentGroup('Готовы к подтверждению', ready)}
       ${reviewed.length ? `<details class="document-history" ${historyOpen ? 'open' : ''}><summary>Уже проверены · ${reviewed.length}</summary>${reviewed.map((file) => fileRow(file)).join('')}</details>` : ''}
       ${sourceFiles.length ? `<details class="letter-archives" ${sourcesOpen ? 'open' : ''}><summary>Архивы и исходные материалы</summary>${sourceFiles.map(branch).join('')}</details>` : ''}
       ${!documents.length && !sourceFiles.length && !linked ? '<p class="hint">В письме нет документов.</p>' : ''}
@@ -329,7 +355,7 @@ function renderLetter(preserve = false) {
     .map((node) => [node.dataset.archive, node.open]) : []);
   const storageIssues = row.files.filter(fileHasStorageIssue);
   const originalIssues = storageIssues.filter((file) => file.source === 'original');
-  const classificationIssues = row.informational ? [] : row.files.filter((file) =>
+  const classificationIssues = row.files.filter((file) =>
     file.document && file.review === 'pending' && file.classification_problem);
   const attention = new Set([...storageIssues, ...classificationIssues].map((file) => file.id));
   const blockers = [];
@@ -358,6 +384,8 @@ function renderLetter(preserve = false) {
     ${backToLetters}
     <div class="card-top"><h2 tabindex="-1" id="letter-title" title="${subject}">${subject}</h2>${statuses}</div>
     <p class="metadata"><span>${sender}</span>${date ? `<span>${date}</span>` : ''}</p>
+    ${approvalBlock(row.approval, 'Обработал письмо')}
+    ${row.last_change ? `<p class="metadata">${esc(approvalLabel(row.last_change, row.last_change.event))}</p>` : ''}
     <div class="region-strip"><div><small>Регион и отчётный год</small><strong>${esc(row.region_name || 'Регион не определён')}${row.period ? ` · ${esc(row.period)}` : ' · год не указан'}</strong></div>${regionAction}</div>
     <details class="mail-body" ${bodyOpen || originalIssues.length ? 'open' : ''}><summary>Исходное письмо</summary>
       <p class="body-text">${esc(row.body || 'В письме нет текста.')}</p>
@@ -840,7 +868,7 @@ async function updateMailStatus(show = false) {
   const check = $('#check');
   check.disabled = info.state === 'running' || (!state.catalog.admin && ['idle', 'choose-folder'].includes(info.state));
   check.textContent = info.state === 'running' ? 'Проверяем почту…' : 'Проверить почту';
-  if (!completenessPage && (show || info.state !== state.mailStatus) && ['done', 'error'].includes(info.state)) await loadInbox();
+  if (!scansPage && !completenessPage && (show || info.state !== state.mailStatus) && ['done', 'error'].includes(info.state)) await loadInbox();
   if (show || (state.mailStatus === 'running' && info.state !== 'running')) {
     notice(indicator.title || indicator.querySelector('span').textContent, info.state === 'error');
   }
@@ -1030,7 +1058,7 @@ async function userList() {
   const users = await request('/api/admin/users');
   state.users = users;
   adminMenu('Пользователи', [['Создать пользователя', 'admin-user-edit'],
-    ...users.map((user) => [`${user.login} · ${user.admin ? 'Администратор' : 'Оператор'}${user.enabled ? '' : ' · отключён'}`,
+    ...users.map((user) => [`${user.full_name ? `${user.full_name} · ` : ''}${user.login} · ${user.admin ? 'Администратор' : 'Оператор'}${user.enabled ? '' : ' · отключён'}`,
                              'admin-user-edit', user.login])]);
 }
 
@@ -1038,6 +1066,7 @@ function userForm(login) {
   const user = state.users.find((item) => item.login === login);
   const form = formDialog(user ? 'Права пользователя' : 'Новый пользователь', `
     <label class="field">Логин<input name="login" value="${esc(login)}" required ${user ? 'readonly' : ''}></label>
+    ${user?.full_name ? `<p class="hint">ФИО: ${esc(user.full_name)}</p>` : ''}
     <label class="field">Роль<select name="role">${option('operator', 'Оператор', user?.admin ? 'admin' : 'operator')}
       ${option('admin', 'Администратор', user?.admin ? 'admin' : 'operator')}</select></label>
     <label class="check-label"><input type="checkbox" name="enabled" ${user?.enabled !== false ? 'checked' : ''}> Доступ разрешён</label>
@@ -1081,12 +1110,6 @@ function changePassword() {
 }
 
 const actions = {
-  'setup-mode': (mode) => {
-    sessionStorage.setItem('bonit-setup-mode', mode);
-    $('#setup-panel').hidden = true;
-    $('#auth-panel').hidden = false;
-    $('#auth-email').focus();
-  },
   'admin-mail': () => adminMenu('Почта', [['Подключить или сменить почту', 'admin-mail-connect'], ['Папка почты и отчётный год', 'admin-mail-settings']]),
   'admin-mail-connect': mailConnection,
   'admin-mail-settings': () => settings(false, 'mail'),
@@ -1327,7 +1350,7 @@ $('#mail-indicator').addEventListener('click', async () => {
   try { await mailConnection(); }
   catch (error) { notice(error.message, true); }
 });
-$('#logout').addEventListener('click', async () => {
+for (const selector of ['#logout', '#profile-logout']) $(selector).addEventListener('click', async () => {
   try { await request('/api/logout', {}); location.reload(); }
   catch (error) { notice(error.message, true); }
 });
@@ -1381,7 +1404,7 @@ async function pollWorkspace() {
   try {
     if (updater.awaitingRestart || updater.reloading) return;
     const updates = [updateMailStatus()];
-    if (!completenessPage) updates.push(loadInbox());
+    if (!scansPage && !completenessPage) updates.push(loadInbox());
     const results = await Promise.allSettled(updates);
     if (results.some((entry) => entry.status === 'rejected')) throw new Error('Сервер недоступен');
     const listed = state.inbox.find((row) => row.id === state.letter?.id);
@@ -1400,6 +1423,21 @@ async function pollWorkspace() {
   }
 }
 
+function renderAuthMode(setup) {
+  $('#auth-title').textContent = setup ? 'Создайте администратора' : 'Войдите в аккаунт';
+  $('#auth-description').textContent = setup
+    ? 'Укажите рабочую почту и пароль от 6 символов. Администратор создаёт аккаунты операторов и назначает им доступ.'
+    : 'Введите свой логин и пароль Bonit.';
+  $('#auth-login-label').textContent = setup ? 'Рабочая почта администратора' : 'Логин или рабочая почта';
+  $('#auth-email').type = setup ? 'email' : 'text';
+  $('#auth-email').inputMode = setup ? 'email' : 'text';
+  $('#auth-password').autocomplete = setup ? 'new-password' : 'current-password';
+  $('#auth-password').minLength = setup ? 6 : 0;
+  $('#auth-submit').textContent = setup ? 'Создать администратора' : 'Войти';
+  $('#auth-network').hidden = !setup;
+  $('#auth-connect').hidden = !setup;
+}
+
 async function start() {
   const session = await request('/api/session');
   state.version = session.version;
@@ -1407,15 +1445,8 @@ async function start() {
   $('#app-version').textContent = session.version || '';
   if (!session.user) {
     const form = $('#auth-form');
-    const minimumPasswordLength = 6;
-    if (session.setup) {
-      $('#auth-title').textContent = 'Создайте вход в реестр';
-      $('#auth-description').textContent = `Введите рабочую почту и придумайте пароль администратора длиной от ${minimumPasswordLength} символов.`;
-      $('#auth-email').type = 'email';
-      $('#auth-password').autocomplete = 'new-password';
-      $('#auth-password').minLength = minimumPasswordLength;
-      $('#auth-submit').textContent = 'Создать аккаунт';
-    }
+    let setup = session.setup;
+    renderAuthMode(setup);
     form.addEventListener('submit', async (event) => {
       event.preventDefault();
       const data = Object.fromEntries(new FormData(form));
@@ -1423,35 +1454,78 @@ async function start() {
       errorBox.hidden = true;
       $('#auth-submit').disabled = true;
       try {
-        if (session.setup && [...data.password].length < minimumPasswordLength) {
-          throw new Error(`Укажите пароль длиной от ${minimumPasswordLength} символов.`);
+        if (setup && [...data.password].length < 6) {
+          throw new Error('Укажите пароль длиной от 6 символов.');
         }
-        await request('/api/login', { ...data, remember: Boolean(data.remember), setup: session.setup });
+        await request('/api/login', { email: data.email, password: data.password, remember: Boolean(data.remember), setup });
+        if (setup) sessionStorage.setItem('bonit-setup-mode', data.network ? 'server' : 'local');
         location.reload();
       } catch (error) {
+        let message = error.message;
+        if (setup) {
+          const current = await request('/api/session').catch(() => null);
+          if (current?.user) {
+            location.reload();
+            return;
+          }
+          if (current && !current.setup) {
+            setup = false;
+            renderAuthMode(false);
+            $('#auth-password').value = '';
+            message = 'Администратор уже создан. Войдите в свой аккаунт.';
+          }
+        }
         errorBox.hidden = false;
-        errorBox.textContent = error.message;
+        errorBox.textContent = message;
       } finally {
         $('#auth-submit').disabled = false;
       }
     });
-    if (session.setup) $('#setup-panel').hidden = false;
-    else {
-      $('#auth-panel').hidden = false;
-      $('#auth-email').focus();
-    }
+    $('#auth-panel').hidden = false;
+    $('#auth-email').focus();
+    return;
+  }
+  if (session.needs_profile) {
+    const form = $('#profile-form');
+    const errorBox = $('#profile-error');
+    $('#profile-login').textContent = session.user;
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      errorBox.hidden = true;
+      $('#profile-submit').disabled = true;
+      try {
+        await request('/api/account/profile', { full_name: form.elements.full_name.value });
+        location.reload();
+      } catch (error) {
+        if (error.status === 401) {
+          location.reload();
+          return;
+        }
+        errorBox.textContent = error.message;
+        errorBox.hidden = false;
+      } finally {
+        $('#profile-submit').disabled = false;
+      }
+    });
+    $('#profile-panel').hidden = false;
+    $('#profile-name').focus();
     return;
   }
   $('#account-name').textContent = session.user;
   state.user = session.user;
   $('#account-name').title = session.user;
   $('#account-actions').hidden = false;
-  $('#inbox-page').hidden = completenessPage;
+  $('#inbox-page').hidden = completenessPage || scansPage;
+  $('#scans-page').hidden = !scansPage;
   $('#completeness-page').hidden = !completenessPage;
-  $(completenessPage ? '#completeness-nav' : '#inbox-nav').setAttribute('aria-current', 'page');
+  $(scansPage ? '#scans-nav' : completenessPage ? '#completeness-nav' : '#inbox-nav').setAttribute('aria-current', 'page');
   $('#application').hidden = false;
   void pollUpdateStatus();
-  [state.catalog] = await Promise.all([request('/api/catalog'), completenessPage ? null : loadInbox()]);
+  [state.catalog] = await Promise.all([request('/api/catalog'), scansPage || completenessPage ? null : loadInbox()]);
+  const role = state.catalog.admin ? 'Администратор' : 'Оператор';
+  $('#account-name').textContent = `${role} · ${session.full_name || session.user}`;
+  $('#account-name').title = session.full_name
+    ? `${role} · ${session.full_name} (${session.user})` : `${role} · ${session.user}`;
   $('#mail-indicator').disabled = !state.catalog.admin;
   for (const selector of ['#settings', '#import']) $(selector).hidden = !state.catalog.admin;
   $('#check').hidden = false;
@@ -1463,7 +1537,9 @@ async function start() {
   sessionStorage.removeItem('bonit-setup-mode');
   if (state.catalog.admin && setupMode === 'server') await networkSettings();
   if (state.catalog.admin && setupMode === 'local') await settings();
-  if (completenessPage) {
+  if (scansPage) {
+    await startScans();
+  } else if (completenessPage) {
     document.title = 'Наполняемость — Приём отчётности';
     const { periods } = await request('/api/completeness');
     const currentPeriod = periods[0];

@@ -23,7 +23,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
 
-from . import __version__, imap, web_completeness, web_config, web_mail
+from . import __version__, imap, scanner, web_scans, web_completeness, web_config, web_mail
 from .appendices import SIGNATURES
 from .archives import CHUNK, MAX_FILE
 from .layout import regional_candidates
@@ -41,7 +41,9 @@ from .web_registry import RegistryLocation, default_database, migrate_registry
 
 STATIC = Path(__file__).with_name('web_static')
 REPORT_FORMS = ('КРС-3', 'КРС-5', 'КРС-6', *(code for code in SIGNATURES if code not in {'КРС-8', 'КРС-9'}))
-ASSETS = {'/': ('index.html', 'text/html'), '/completeness': ('index.html', 'text/html'), '/app.css': ('app.css', 'text/css'),
+ASSETS = {'/scans': ('index.html', 'text/html'), '/scans.js': ('scans.js', 'text/javascript'),
+          '/scan_sheet.js': ('scan_sheet.js', 'text/javascript'),
+          '/': ('index.html', 'text/html'), '/completeness': ('index.html', 'text/html'), '/app.css': ('app.css', 'text/css'),
           '/app.js': ('app.js', 'text/javascript'), '/theme.js': ('theme.js', 'text/javascript'),
           '/favicon.ico': ('bonit.ico', 'image/vnd.microsoft.icon')}
 TEMPORARY_LIMIT = 2 * MAX_FILE
@@ -114,7 +116,7 @@ def register_csv(register, operator, kind='files'):
     return export_csv(register.db, kind, regions)
 
 
-def detail(register, ident):
+def detail(register, ident, *, include_audit=False):
     mail, files, links = register.detail(ident, classify=False)
     if mail is None:
         raise LookupError('Письмо не найдено')
@@ -127,14 +129,37 @@ def detail(register, ident):
                   region_conflict=not mail['region_confirmed'] and bool(evidence - {mail['region']}),
                   status=status, layout_pending=layout is not None, layout_issue=layout['issue'] if layout else '',
                   completed=status == 'done')
+    approvals, changes = {}, {}
+    if include_audit:
+        for record in register.db.execute('''SELECT object_id,event,created,payload FROM audit
+            WHERE (object_id=? OR object_id IN (SELECT id FROM files WHERE email_id=?))
+              AND event IN ('Письмо обработано','Принята редакция','Подтверждён повтор',
+                            'Подтверждён регион и период письма','Изменена отметка о письме',
+                            'Исправлена классификация','Файл связан с облачной ссылкой') ORDER BY id''', (ident, ident)):
+            payload = json.loads(record['payload'])
+            actor = {'operator': payload.get('оператор', ''), 'full_name': payload.get('ФИО', ''),
+                     'created': record['created'], 'event': record['event']}
+            if record['event'] in {'Письмо обработано', 'Принята редакция', 'Подтверждён повтор'}:
+                approvals[record['object_id']] = actor
+            elif actor['operator']:
+                changes[record['object_id']] = actor
+        result['approval'] = approvals.get(ident) if result['completed'] else None
+        result['last_change'] = changes.get(ident)
     result['files'] = []
     for row in files:
         item = {key: row[key] for key in ('id', 'parent_id', 'link_id', 'source', 'name', 'relative_name', 'size', 'file_format',
                 'state', 'archive_state', 'kind', 'direction', 'qualifier', 'form_code', 'review', 'evidence')}
         item['name'] = attachment_label(row['name'])
+        if row['file_format'] == '.fdb':
+            scan = register.db.execute('SELECT status FROM database_scans WHERE file_id=? ORDER BY id DESC LIMIT 1',
+                                       (row['id'],)).fetchone()
+            item['scan'] = scanner.STATUS[scan[0]] if scan else 'Ожидает проверки'
         item['issue'] = row['archive_issue'] or row['issue']
         item['document'] = not (row['archive_state'] or row['source'] == 'original'
                                 or row['file_format'] == '.eml' or row['kind'] == 'Служебный файл')
+        if include_audit:
+            item['approval'] = approvals.get(row['id']) if row['review'] != 'pending' else None
+            item['last_change'] = changes.get(row['id'])
         item['review_problem'] = register.review_problem(row, mail) if item['document'] else ''
         item['classification_problem'] = register.classification_problem(row) if item['document'] else ''
         result['files'].append(item)
@@ -158,7 +183,7 @@ class OperatorRegister(Register):
         self.operator = operator
 
     def audit(self, event, ident, payload):
-        super().audit(event, ident, {**payload, 'оператор': self.operator.name})
+        super().audit(event, ident, {**payload, 'оператор': self.operator.name, 'ФИО': self.operator.full_name})
 
 
 class Workspace(ThreadingHTTPServer):
@@ -167,6 +192,7 @@ class Workspace(ThreadingHTTPServer):
         self.data = Path(data).resolve()
         self.lock = threading.RLock()
         self.stop = threading.Event()
+        self.scan_worker = None
         self.mail_cancel = threading.Event()
         self.wake = threading.Event()
         self.secret = ''
@@ -232,6 +258,10 @@ class Workspace(ThreadingHTTPServer):
             self.maintenance = threading.Thread(target=self.maintenance_loop, daemon=True)
             self.maintenance.start()
             self.updates.start()
+            with self.register() as reg, reg.db:
+                scanner.initialize(reg.db)
+            self.scan_worker = threading.Thread(target=scanner.loop, args=(self,), daemon=True)
+            self.scan_worker.start()
 
     @property
     def storage(self):
@@ -379,6 +409,8 @@ class Workspace(ThreadingHTTPServer):
         self.mail_cancel.set()
         self.wake.set()
         super().server_close()
+        if self.scan_worker is not None:
+            self.scan_worker.join()
         self.updates.close()
         if self.worker is not None:
             self.worker.join()
@@ -450,6 +482,10 @@ class Handler(BaseHTTPRequestHandler):
                       or (self.command == 'POST' and path in {'/api/login', '/api/logout'}))
             if self.operator is None and not public:
                 self.json({'error': 'Войдите под своей учётной записью'}, 401)
+                return
+            if self.operator and self.operator.needs_profile and not public and not (
+                    self.command == 'POST' and path == '/api/account/profile'):
+                self.json({'error': 'Заполните ФИО перед началом работы'}, 403)
                 return
             if self.command == 'GET' and path in {'/api/session', '/api/update-status'}:
                 action(path)
@@ -559,6 +595,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == '/api/session':
             self.json({'user': self.operator.name if self.operator else None, 'version': __version__,
+                       'full_name': self.operator.full_name if self.operator else '',
+                       'needs_profile': bool(self.operator and self.operator.needs_profile),
                        'instance_id': self.server.instance_id,
                        'setup': self.operator is None and self.server.local_setup and self.server.access.needs_setup()})
             return
@@ -607,6 +645,8 @@ class Handler(BaseHTTPRequestHandler):
         with self.server.lock, self.server.register(self.operator) as register:
             if path == '/api/inbox':
                 response = inbox(register, self.operator)
+            elif path == '/api/scans':
+                response = web_scans.listing(register)
             elif path == '/api/completeness':
                 response = {'periods': web_completeness.periods(register.db, self.operator, web_mail.previous_year())}
             elif match := re.fullmatch(r'/api/completeness/(20[0-9]{2})/([0-9]{2,3})', path):
@@ -634,7 +674,7 @@ class Handler(BaseHTTPRequestHandler):
                 response = {key: profile[key] for key in ('host', 'port', 'login')}
             elif match := re.fullmatch(r'/api/letters/([a-f0-9]{32})', path):
                 self.require_letter(register, match[1])
-                response = detail(register, match[1])
+                response = detail(register, match[1], include_audit=self.operator.admin)
             else:
                 raise LookupError('Страница не найдена')
         self.json(response)
@@ -741,6 +781,14 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/api/login':
             self.login(data)
             return
+        if path == '/api/account/profile':
+            with self.server.login_lock:
+                actor = self.server.access.operator(self.token)
+                if actor is None:
+                    raise PermissionError('Войдите под своей учётной записью')
+                self.server.access.set_full_name(actor.name, data.get('full_name'))
+            self.json({'ok': True})
+            return
         if path == '/api/account/password':
             with self.server.login_lock:
                 self.server.access.change_password(self.operator.name, data.get('current'), data.get('password'))
@@ -776,7 +824,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         guard = self.server.import_lock if path.endswith('/file') and data.get('operation') == 'retry' else nullcontext()
         with guard, self.server.lock, self.server.register(self.operator) as register:
-            if path == '/api/mail-check':
+            if path == '/api/scans':
+                response = web_scans.change(register, data)
+            elif path == '/api/mail-check':
                 self.server.request_mail_check(web_mail.profile_settings(register))
                 response = {'ok': True}
             elif path == '/api/mail-disconnect':
@@ -1047,12 +1097,11 @@ class Handler(BaseHTTPRequestHandler):
 
         mail, files, _ = register.detail(ident, classify=False)
         documents = []
-        if not letter['informational']:
-            pending = {row['id'] for row in letter['files'] if row['document'] and row['review'] == 'pending'}
-            for row in files:
-                if row['id'] in pending:
-                    key = register.file_key(row, mail)
-                    documents.append((row, key))
+        pending = {row['id'] for row in letter['files'] if row['document'] and row['review'] == 'pending'}
+        for row in files:
+            if row['id'] in pending:
+                key = register.file_key(row, mail)
+                documents.append((row, key))
         register.verify_storage()
         for row in files:
             register.verify_saved_file(row)

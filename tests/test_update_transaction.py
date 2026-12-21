@@ -188,6 +188,8 @@ class UpdateTransactionTests(unittest.TestCase):
                         return response.code, json.load(response)
 
                 self.assertEqual(request('/api/login', {'email': login, 'password': 'fixture-password'})[0], 200)
+                if login == 'operator':
+                    self.assertEqual(request('/api/account/profile', {'full_name': 'Иванов Иван Иванович'})[0], 200)
                 return request
 
             try:

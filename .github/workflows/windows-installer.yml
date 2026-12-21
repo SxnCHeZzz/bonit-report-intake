@@ -65,6 +65,9 @@ jobs:
           $version = python -c "from bonit import __version__; print(__version__)"
           $versionFile = Join-Path $env:RUNNER_TEMP 'bonit-version.txt'
           python packaging/windows/version_info.py $version $versionFile
+          $scanner = Join-Path $env:RUNNER_TEMP 'bonit-scanner'
+          dotnet publish scanner/ScanFDB.csproj -c Release -r win-x64 --self-contained true -o $scanner
+          if (!(Test-Path "$scanner/ScanFDB.exe")) { throw 'ScanFDB missing' }
           $native = Join-Path $env:RUNNER_TEMP 'bonit-native'
           $licenses = Join-Path $env:RUNNER_TEMP 'bonit-licenses'
           $updateKey = Join-Path $env:RUNNER_TEMP 'update-key.pem'
@@ -76,7 +79,7 @@ jobs:
             --version-file $versionFile --paths . --copy-metadata pypdf --copy-metadata xlrd `
             --copy-metadata cryptography --copy-metadata packaging --hidden-import packaging.version `
             --add-data 'bonit/schema.sql:bonit' --add-data 'bonit/register_views.sql:bonit' --add-data 'bonit/web_static:bonit/web_static' `
-            --add-data "${native}:bonit/native" --add-data "${licenses}:licenses" @updateData `
+            --add-data "${scanner}:bonit/scanner" --add-data "${native}:bonit/native" --add-data "${licenses}:licenses" @updateData `
             packaging/windows/start.py
 
           # Binary dependency discovery can resolve OpenSSL from another tool on PATH.
@@ -141,6 +144,12 @@ jobs:
           $version = python -c "from bonit import __version__; print(__version__)"
           $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
           Remove-Item Env:BONIT_LIBARCHIVE -ErrorAction SilentlyContinue
+          $scanExe = Join-Path (Split-Path $target) '_internal/bonit/scanner/ScanFDB.exe'
+          $probe = & $scanExe --self-test | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $probe.version -ne 1 -or $probe.charset -ne 1251 -or
+              $probe.driver -ne 'FirebirdSql.Data.FirebirdClient' -or $probe.mapper -ne 'Dapper') {
+            throw 'The installed ScanFDB module failed its self-test'
+          }
           $runtime = Start-Process $target -ArgumentList "--runtime-report `"$env:RUNNER_TEMP\runtime.json`"" -PassThru -Wait
           if ($runtime.ExitCode -ne 0) { throw "Installed runtime probe exited with code $($runtime.ExitCode)" }
           $report = Get-Content -Raw "$env:RUNNER_TEMP\runtime.json" | ConvertFrom-Json
@@ -243,7 +252,7 @@ jobs:
             if ($health.app -ne 'bonit-report-intake' -or $health.version -ne $version) {
               throw 'The expected installed application version did not start'
             }
-            foreach ($path in @('/', '/app.css', '/app.js', '/favicon.ico')) {
+            foreach ($path in @('/', '/app.css', '/app.js', '/scans', '/scans.js', '/scan_sheet.js', '/favicon.ico')) {
               $response = Invoke-WebRequest "http://127.0.0.1:18765$path" -TimeoutSec 5
               if (-not $response.Content) { throw "Missing web content at $path" }
             }
@@ -279,6 +288,7 @@ jobs:
           $fixtures = @{
             'v0.2.3' = '034afd435c39cb16f74f728a8717a5b886aa13d1b0b88e67cd7e49df6f0a402f'
             'v0.2.6' = '5314c822a03a1be1d057ab563939a75ffcc6ca76f62f48a178a9c292905d6b54'
+            'v0.2.8' = '2ddf7cd3ece3b550c34edefb2fedcf0beebbf71829cfb54499bdbb160bdd7ad6'
             'v0.2.7' = '8c604deae727b3dd5a8232a748e9cf70ad0e0d42512bf560306f3f3bba6a2d30'
           }
           foreach ($tag in $fixtures.Keys) {
@@ -294,7 +304,7 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           $python = Join-Path $env:pythonLocation 'python.exe'
           $version = & $python -c "from bonit import __version__; print(__version__)"
-          foreach ($tag in @('v0.2.3', 'v0.2.6', 'v0.2.7')) {
+          foreach ($tag in @('v0.2.3', 'v0.2.6', 'v0.2.7', 'v0.2.8')) {
             $directory = Join-Path $env:RUNNER_TEMP "bonit-upgrade-$tag"
             ./packaging/windows/verify_upgrade.ps1 -Tag $tag -Version $version -Previous "$directory\Bonit-Setup-x64.exe" `
               -Installer 'dist/installer/Bonit-Setup-x64.exe' -Python $python -Work "$directory\isolated"

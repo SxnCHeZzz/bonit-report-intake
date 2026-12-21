@@ -23,6 +23,9 @@ CREATE TABLE IF NOT EXISTS users (
     login TEXT PRIMARY KEY, salt BLOB NOT NULL, hash TEXT NOT NULL, admin INTEGER NOT NULL,
     all_regions INTEGER NOT NULL, regions TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1
 );
+CREATE TABLE IF NOT EXISTS user_profiles (
+    login TEXT PRIMARY KEY REFERENCES users(login), full_name TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS sessions (
     token TEXT PRIMARY KEY, login TEXT NOT NULL, account_version TEXT NOT NULL, expires INTEGER NOT NULL
 );
@@ -35,6 +38,11 @@ class Operator:
     regions: frozenset[str] = frozenset()
     admin: bool = False
     all_regions: bool = False
+    full_name: str = ''
+
+    @property
+    def needs_profile(self):
+        return not self.admin and not self.full_name
 
     def sees(self, region):
         return region == '' or self.can_assign_region(region)
@@ -134,19 +142,38 @@ class SessionStore:
         return Operator(email, admin=True, all_regions=True)
 
     def account(self, db, name):
-        row = db.execute('SELECT salt,hash,admin,all_regions,regions FROM users WHERE login=? AND enabled=1',
+        row = db.execute('''SELECT u.salt,u.hash,u.admin,u.all_regions,u.regions,COALESCE(p.full_name,'')
+            FROM users u LEFT JOIN user_profiles p ON p.login=u.login WHERE u.login=? AND u.enabled=1''',
                          (name,)).fetchone()
         if row:
-            salt, digest, admin, all_regions, regions = row
-            return Operator(name, frozenset(json.loads(regions)), bool(admin), bool(all_regions)), salt, digest
+            salt, digest, admin, all_regions, regions, full_name = row
+            return Operator(name, frozenset(json.loads(regions)), bool(admin), bool(all_regions), full_name), salt, digest
         return None
 
     def users(self):
         with self.connect() as db:
             return [{'login': name, 'admin': bool(admin), 'all_regions': bool(all_regions),
-                     'regions': json.loads(regions), 'enabled': bool(enabled)}
-                    for name, admin, all_regions, regions, enabled in db.execute(
-                        'SELECT login,admin,all_regions,regions,enabled FROM users ORDER BY login')]
+                     'regions': json.loads(regions), 'enabled': bool(enabled), 'full_name': full_name}
+                    for name, admin, all_regions, regions, enabled, full_name in db.execute(
+                        '''SELECT u.login,u.admin,u.all_regions,u.regions,u.enabled,COALESCE(p.full_name,'')
+                           FROM users u LEFT JOIN user_profiles p ON p.login=u.login ORDER BY u.login''')]
+
+    def set_full_name(self, login, value):
+        if not isinstance(value, str) or len(value) > 150:
+            raise ValueError('Укажите фамилию и имя, отчество — при наличии (до 150 символов)')
+        parts = value.split()
+        if len(parts) < 2 or not all(part.replace('-', '').replace("'", '').replace('’', '').isalpha()
+                                    for part in parts):
+            raise ValueError('Укажите фамилию и имя, отчество — при наличии')
+        name = ' '.join(parts)
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            record = self.account(db, login)
+            if not record or record[0].admin:
+                raise PermissionError('Заполнение ФИО доступно оператору')
+            if record[0].full_name and record[0].full_name != name:
+                raise ValueError('ФИО уже сохранено')
+            db.execute('INSERT OR IGNORE INTO user_profiles VALUES (?,?)', (login, name))
 
     def save_user(self, data, allowed_regions):
         name = data.get('login')

@@ -52,6 +52,8 @@ CREATE TABLE IF NOT EXISTS audit (
     event TEXT NOT NULL, object_id TEXT NOT NULL, payload TEXT NOT NULL
 );
 
+CREATE INDEX IF NOT EXISTS audit_object ON audit(object_id, id);
+
 CREATE TABLE IF NOT EXISTS email_sources (
     origin TEXT PRIMARY KEY NOT NULL,
     email_id TEXT NOT NULL REFERENCES emails(id),
@@ -117,3 +119,38 @@ CREATE TRIGGER IF NOT EXISTS file_insert_revision AFTER INSERT ON files
 BEGIN UPDATE emails SET revision=revision+1 WHERE id=NEW.email_id; END;
 CREATE TRIGGER IF NOT EXISTS link_changes_revision AFTER UPDATE ON links WHEN OLD.status IS NOT NEW.status
 BEGIN UPDATE emails SET revision=revision+1 WHERE id=NEW.email_id; END;
+
+-- Attempts are append-only after completion. The partial index also serializes retries.
+CREATE TABLE IF NOT EXISTS database_scans (
+    id INTEGER PRIMARY KEY, file_id TEXT NOT NULL REFERENCES files(id), sha256 TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('queued','running','ok','partial','error')),
+    created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, finished TEXT, version INTEGER NOT NULL DEFAULT 1,
+    result TEXT NOT NULL DEFAULT '{}', issue TEXT NOT NULL DEFAULT ''
+);
+CREATE UNIQUE INDEX IF NOT EXISTS scan_active ON database_scans(file_id) WHERE status IN ('queued','running');
+CREATE INDEX IF NOT EXISTS scan_latest ON database_scans(file_id,id DESC);
+CREATE INDEX IF NOT EXISTS scan_queue ON database_scans(status,id);
+CREATE TRIGGER IF NOT EXISTS queue_stored_database AFTER UPDATE OF state ON files
+WHEN NEW.state='stored' AND NEW.file_format='.fdb' AND OLD.state!='stored'
+BEGIN
+    INSERT INTO database_scans(file_id,sha256,status)
+    SELECT NEW.id,NEW.sha256,'queued' WHERE NOT EXISTS
+    (SELECT 1 FROM database_scans WHERE file_id=NEW.id AND sha256=NEW.sha256);
+END;
+CREATE TRIGGER IF NOT EXISTS queue_new_database AFTER INSERT ON files
+WHEN NEW.state='stored' AND NEW.file_format='.fdb'
+BEGIN
+    INSERT INTO database_scans(file_id,sha256,status) VALUES(NEW.id,NEW.sha256,'queued');
+END;
+CREATE TABLE IF NOT EXISTS database_comparisons (
+    id INTEGER PRIMARY KEY, first_id TEXT NOT NULL REFERENCES files(id),
+    second_id TEXT NOT NULL REFERENCES files(id), snapshot TEXT NOT NULL,
+    decision TEXT NOT NULL, created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CHECK(first_id < second_id)
+);
+CREATE INDEX IF NOT EXISTS comparison_latest ON database_comparisons(first_id,second_id,id DESC);
+CREATE TABLE IF NOT EXISTS database_series_files (
+    file_id TEXT PRIMARY KEY REFERENCES files(id), series TEXT NOT NULL, snapshot TEXT NOT NULL,
+    current INTEGER NOT NULL CHECK(current IN (0,1))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS series_current ON database_series_files(series) WHERE current=1;

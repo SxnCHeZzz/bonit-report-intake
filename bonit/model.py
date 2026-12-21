@@ -1149,7 +1149,7 @@ class Register:
             return json.dumps([mail['region'], mail['period'], row['direction'], row['kind'], row['form_code'], row['sha256']],
                               ensure_ascii=False)
         unique = row['id'] if row['kind'] in {'Сопроводительное письмо', 'Дополнительный материал', 'Пояснение',
-                                             'Комплект приложений'} else ''
+                                             'Комплект приложений', 'Информация'} else ''
         qualifier, breed = normalized(row['qualifier']), normalized(row['breed'])
         # Keep existing keys for legacy rows whose sole qualifier was the breed.
         discriminator = qualifier if not breed or breed == qualifier else (

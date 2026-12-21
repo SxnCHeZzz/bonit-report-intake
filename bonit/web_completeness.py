@@ -46,9 +46,8 @@ def region_files(db, region, period):
              e.region_confirmed, e.sender, e.subject, e.received, e.sent, e.registered,
              x.sheets, ({UNINDEXED_WORKBOOK} AND f.size<=?) AS awaiting_index
         FROM emails e JOIN files f ON f.email_id=e.id
-        LEFT JOIN web_letters w ON w.email_id=e.id
         LEFT JOIN file_workbook_forms x ON x.file_id=f.id
-        WHERE e.region=? AND e.period=? AND NOT COALESCE(w.informational, 0)
+        WHERE e.region=? AND e.period=?
           AND f.source<>'original' AND f.archive_state='' AND f.file_format<>'.eml'
           AND f.kind NOT IN ('Служебный файл', 'Сопроводительное письмо')
           AND f.review IN ('accepted', 'pending')
