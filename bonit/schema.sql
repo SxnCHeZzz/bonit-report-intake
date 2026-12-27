@@ -154,3 +154,90 @@ CREATE TABLE IF NOT EXISTS database_series_files (
     current INTEGER NOT NULL CHECK(current IN (0,1))
 );
 CREATE UNIQUE INDEX IF NOT EXISTS series_current ON database_series_files(series) WHERE current=1;
+
+-- A directory is evidence for a key, not an assignment to an Excel row.
+CREATE TABLE IF NOT EXISTS shoz_evidence (
+    nobl INTEGER NOT NULL, nhoz INTEGER NOT NULL, inn TEXT NOT NULL, kpp TEXT NOT NULL,
+    first_scan INTEGER NOT NULL REFERENCES database_scans(id),
+    PRIMARY KEY(nobl,nhoz,inn,kpp)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS breeding_imports (
+    id INTEGER PRIMARY KEY, digest TEXT NOT NULL UNIQUE, created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS breeding_entries (
+    id INTEGER PRIMARY KEY, version INTEGER NOT NULL REFERENCES breeding_imports(id),
+    line INTEGER NOT NULL, region TEXT NOT NULL, activity TEXT NOT NULL, inn TEXT NOT NULL,
+    kpp TEXT NOT NULL, name TEXT NOT NULL, address TEXT NOT NULL, breed TEXT NOT NULL, ogrn TEXT NOT NULL,
+    UNIQUE(version,line)
+);
+CREATE INDEX IF NOT EXISTS breeding_lookup ON breeding_entries(version,region,inn);
+CREATE TABLE IF NOT EXISTS breeding_links (
+    region TEXT NOT NULL, nobl INTEGER NOT NULL, nhoz INTEGER NOT NULL,
+    entry INTEGER NOT NULL REFERENCES breeding_entries(id), source TEXT NOT NULL,
+    evidence TEXT NOT NULL,
+    PRIMARY KEY(region,nobl,nhoz)
+);
+
+CREATE TABLE IF NOT EXISTS farm_plans (
+    period TEXT PRIMARY KEY, version INTEGER NOT NULL REFERENCES breeding_imports(id),
+    rules TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS farm_documents (
+    file_id TEXT PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
+    region TEXT NOT NULL, period TEXT NOT NULL, entry INTEGER REFERENCES breeding_entries(id),
+    outside TEXT NOT NULL DEFAULT '', revision TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS farm_document_entries (
+    file_id TEXT NOT NULL REFERENCES farm_documents(file_id) ON DELETE CASCADE,
+    entry INTEGER NOT NULL REFERENCES breeding_entries(id),
+    PRIMARY KEY(file_id, entry)
+);
+CREATE TABLE IF NOT EXISTS farm_cards (
+    entry INTEGER PRIMARY KEY REFERENCES breeding_entries(id),
+    name TEXT NOT NULL, address TEXT NOT NULL, note TEXT NOT NULL, revision TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS breeding_history (
+    version INTEGER NOT NULL REFERENCES breeding_imports(id),
+    region TEXT NOT NULL, nobl INTEGER NOT NULL, nhoz INTEGER NOT NULL,
+    entry INTEGER NOT NULL REFERENCES breeding_entries(id), evidence TEXT NOT NULL,
+    PRIMARY KEY(version, region, nobl, nhoz)
+);
+CREATE TABLE IF NOT EXISTS breeding_successors (
+    previous INTEGER PRIMARY KEY REFERENCES breeding_entries(id),
+    next INTEGER UNIQUE NOT NULL REFERENCES breeding_entries(id)
+);
+
+CREATE TABLE IF NOT EXISTS file_farm_hints (
+    file_id TEXT PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
+    evidence TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS file_ocr (
+    file_id TEXT PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
+    sha256 TEXT NOT NULL, version INTEGER NOT NULL, evidence TEXT NOT NULL
+);
+
+-- Original attachments remain immutable. A decision identifies a page range
+-- or worksheet in that attachment and a record in the selected book.
+CREATE TABLE IF NOT EXISTS farm_part_links (
+    file_id TEXT NOT NULL REFERENCES farm_documents(file_id) ON DELETE CASCADE,
+    entry INTEGER NOT NULL REFERENCES breeding_entries(id),
+    page INTEGER NOT NULL, last_page INTEGER NOT NULL, sheet TEXT NOT NULL,
+    material TEXT NOT NULL,
+    PRIMARY KEY (file_id, entry, page, last_page, sheet, material)
+);
+CREATE TABLE IF NOT EXISTS ocr_retries (
+    file_id TEXT PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
+    attempts INTEGER NOT NULL, retry_at INTEGER, reason TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS breeding_sources (
+    entry INTEGER PRIMARY KEY REFERENCES breeding_entries(id) ON DELETE CASCADE,
+    sheet TEXT NOT NULL, source_line INTEGER NOT NULL
+);
+
+-- Unlike shoz_evidence (first occurrence), store each scan as a distinct source.
+CREATE TABLE IF NOT EXISTS shoz_scan_evidence (
+    nobl INTEGER NOT NULL, nhoz INTEGER NOT NULL, inn TEXT NOT NULL, kpp TEXT NOT NULL,
+    scan_id INTEGER NOT NULL REFERENCES database_scans(id) ON DELETE CASCADE,
+    PRIMARY KEY(nobl,nhoz,scan_id,inn,kpp)
+) WITHOUT ROWID;

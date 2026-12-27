@@ -146,6 +146,696 @@ def message(payload=b'example', second=None):
     return letter.as_bytes()
 
 
+class AnnualFarmTests(unittest.TestCase):
+    def setUp(self):
+        from bonit import breeding, farms
+        self.farms = farms
+        self.br = breeding
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        p = Path(tmp.name)
+        (p/'profile').mkdir()
+        self.reg = OperatorRegister(p/'profile', p/'files', Operator('admin', admin=True))
+        self.addCleanup(self.reg.close)
+        self.row = (2,'07','Мясное скотоводство','7707083893','770701001','=Тест','Зольский район','Калмыцкая','')
+        self.version = breeding.import_book(self.reg, 'first', [self.row])['version']
+        self.entry = breeding.register_rows(self.reg, self.version)[0]['id']
+        self.kind = 'Карточка хозяйства'
+        self.rules = dict(action='plan',period='2025',revision=0,version=self.version,
+                          rules={self.row[2]:[self.kind]})
+
+    def add(self, n, review='accepted', kind=None, region='07', period='2025'):
+        eid = self.reg.ingest(message(bytes([n])), 'eml:'+str(n), region=region, period=period)
+        with self.reg.db as db:
+            db.execute('UPDATE emails SET region_confirmed=1,period=? WHERE id=?',(period,eid))
+            db.execute("UPDATE files SET kind=?,review=?,direction='мясной' WHERE email_id=? AND name='report.csv'",
+                       (kind or self.kind,review,eid))
+            return db.execute("SELECT id FROM files WHERE email_id=? AND name='report.csv'",(eid,)).fetchone()[0]
+
+    def assign(self, fid, outside=''):
+        self.farms.change(self.reg,dict(self.farms.file_context(self.reg,fid),action='assign',
+                                       entry=None if outside else self.entry,outside=outside))
+
+    def year(self, period='2025'):
+        return self.farms.report(self.reg,period)
+
+    def incoming(self, attachments, confirm=True):
+        msg = EmailMessage()
+        msg['Subject'] = 'Пакет хозяйств за 2025 год'
+        msg.set_content('Данные от региона')
+        for name, data in attachments:
+            msg.add_attachment(data, maintype='application', subtype='octet-stream', filename=name)
+        eid = self.reg.ingest(msg.as_bytes(), 'eml:mixed', region='07', period='2025')
+        if confirm:
+            self.reg.update_email(eid, '07', '2025')
+        return eid
+
+    def test_regional_online_receipt_needs_an_attachment_for_farm_coverage(self):
+        from bonit.appendices import SIGNATURES
+        from bonit.web_completeness import ONLINE_FORMS
+        code = 'КРС-1.2'
+        self.farms.change(self.reg, dict(self.rules, rules={self.row[2]: [code]}))
+        set_online_receipt(self.reg.db, '07', '2025', code, True)
+        report = self.year()
+        self.assertNotIn('online', report['columns'])
+        for form in ONLINE_FORMS:
+            self.assertEqual(report['columns']['appendices'].count(form), 1)
+        self.assertEqual(report['groups'][0]['missing'], [code])
+
+        content = ';'.join(SIGNATURES[code]) + '\nИНН;7707083893'
+        eid = self.incoming([(code + '.csv', content.encode())])
+        attachment, = [f for f in self.reg.detail(eid, classify=False)[1] if f['form_code'] == code]
+        self.assign(attachment['id'])
+        with self.reg.db as db:
+            db.execute("UPDATE files SET review='accepted' WHERE id=?", (attachment['id'],))
+        group, = self.year()['groups']
+        self.assertEqual(group['accepted'], [code])
+        doc, = group['files']
+        self.assertEqual(doc['email_id'], eid)
+        self.assertEqual(doc['parts'][0]['section'], 'appendices')
+        self.assertEqual(doc['parts'][0]['form_code'], code)
+
+    def test_suggested_file_remains_missing_until_operator_links_it(self):
+        from bonit import ocr
+        row = (2,*self.row[1:5],'ООО Луговое',*self.row[6:])
+        version = self.br.import_book(self.reg,'suggestions',[row])['version']
+        self.farms.change(self.reg,dict(self.rules,version=version))
+        eid = self.incoming([('ООО Луговое карточка.jpg',b'image')],confirm=False)
+        db = self.reg.db
+        with db:
+            db.execute("UPDATE files SET kind=?,file_format='.pdf',direction='мясной' WHERE email_id=? AND source<>'original'",
+                       (self.kind,eid))
+        file = db.execute("SELECT * FROM files WHERE email_id=? AND file_format='.pdf'",(eid,)).fetchone()
+        ocr.save(self.reg,file,ocr.evidence(['Карточка хозяйства\nМясных пород\nКБР'],[1],1))
+        self.assertNotIn('suggestions',self.year()['groups'][0])
+        self.reg.update_email(eid,'07','2025')
+        group, = self.year()['groups']
+        self.assertEqual(group['missing'],[self.kind])
+        self.assertEqual(group['waiting'],[])
+        self.assertEqual([f['id'] for f in group['suggestions'][self.kind]],[file['id']])
+        ctx = self.farms.file_context(self.reg,file['id'])
+        self.farms.change(self.reg,dict(ctx,action='assign',entries=[group['id']]))
+        group, = self.year()['groups']
+        self.assertNotIn('suggestions',group)
+        self.assertEqual(group['missing'],[])
+        self.assertEqual(group['waiting'],[self.kind])
+
+    def test_attachment_matching_stays_inside_region_and_preserves_operator_choice(self):
+        from bonit import web_scans
+        first = (2,*self.row[1:5],'ООО «Луговое»',*self.row[6:])
+        second = (3,'07',self.row[2],'7736050003','773601001','АО «Рассвет»',*self.row[6:])
+        other = (4,'12',*first[2:])
+        version = self.br.import_book(self.reg,'more',[first,second,other])['version']
+        a,b,c = [r['id'] for r in self.br.register_rows(self.reg,version)]
+        eid = self.incoming([('КРС-9_07_ООО_Луговое.csv',b'x'),('Лаб-2 АО Рассвет.csv',b'y'),
+                             ('карточка.csv',b'z'),('Региональный свод ООО Луговое.csv',b'x')],False)
+        self.reg.db.executescript(SCHEMA)
+        proposed = [f for f in detail(self.reg,eid)['files'] if f.get('farm_proposed')]
+        self.assertCountEqual([f['assigned_farm'] for f in proposed],[first[5],second[5]])
+        self.assertFalse(any(g['files'] for g in self.year()['groups']))
+        self.reg.update_email(eid,'07','2025')
+        groups = {g['id']:g['files'] for g in self.year()['groups']}
+        self.assertFalse(groups[c])
+        self.assertEqual(groups[b][0]['parts'][0]['form_code'],'Лаб-2')
+        self.assertEqual(len(self.year()['unresolved']),1)
+        self.assertFalse(groups[a][0]['accepted'])
+        fid = groups[a][0]['id']
+        self.assertEqual(self.farms.choices(self.reg,fid)['linked_entries'],[a])
+        self.farms.change(self.reg,dict(self.farms.file_context(self.reg,fid),action='assign',entries=[b]))
+        self.assertEqual(len(next(g for g in self.year()['groups'] if g['id']==b)['files']),2)
+        self.farms.change(self.reg,dict(self.farms.file_context(self.reg,fid),action='assign',entries=[],block=True))
+        self.assertNotIn(fid,[f['id'] for g in self.year()['groups'] for f in g['files']])
+        self.farms.change(self.reg,dict(self.farms.file_context(self.reg,fid),action='assign',entries=[],clear=True))
+        docs = web_scans.listing(self.reg,include_register=True,register_period='2025')['farm_files']
+        self.assertCountEqual([g['entries'] for g in docs],[[a],[b]])
+        self.reg.update_email(eid,'12','2024')
+        self.assertFalse(any(g['files'] for g in self.year()['groups']))
+        self.assertFalse(any(g['files'] for g in self.year('2024')['groups']))
+
+    def test_inventory_reads_past_csv_preview_and_checks_region_and_direction(self):
+        header = 'Порода;Хозяйство;Область;Номер;Возраст отъема;205\n'
+        rows = 'порода;Тест;07;123;10;20\n' * 3000
+        self.incoming([
+            ('КРС-9.csv', (header+rows).encode('cp1251')),
+            ('КРС-9 Тест.csv', (header+rows+'порода;Другое;07;124;10;20').encode()),
+            ('КРС-9 2.csv', (header+rows.replace(';07;', ';12;')).encode()),
+            ('КРС-9 3.csv', (header+rows.replace(';07;', ';;')).encode()),
+            ('КРС-8.csv', (header.replace('Возраст отъема;205','Удой;Жир')+rows).encode()),
+        ])
+        report = self.year()
+        doc, = report['groups'][0]['files']
+        self.assertEqual(doc['name'], 'КРС-9.csv')
+        self.assertEqual(doc['materials'], ['КРС-9'])
+        self.assertEqual(len(report['unresolved']), 4)
+
+    def test_inventory_excel_scopes_package_and_rejects_late_conflicting_row(self):
+        from bonit.appendices import SHEET_NS, LINK_NS
+        def book(other):
+            data = io.BytesIO()
+            def row(n, values):
+                cells = ''.join(f'<c r="{c}{n}" t="inlineStr"><is><t>{v}</t></is></c>'
+                                for c,v in zip('ABCDEF', values))
+                return f'<row r="{n}">{cells}</row>'
+            grid = row(1,['Порода','Хозяйство','Область','Номер','Возраст отъема','205'])
+            grid += row(2,['А','Тест','07']) + row(1500,['Б',other,'07'])
+            second = row(1,['Отчёт о наличии племенных быков-производителей мясного направления',
+                            'Наличие быков на отчётную дату'])
+            with zipfile.ZipFile(data,'w') as archive:
+                archive.writestr('xl/workbook.xml', f'<workbook xmlns="{SHEET_NS}" xmlns:r="{LINK_NS}">'
+                    '<sheets><sheet name="КРС-9" r:id="a"/><sheet name="КРС-5.2" r:id="b"/></sheets></workbook>')
+                archive.writestr('xl/_rels/workbook.xml.rels', '<Relationships>'
+                    '<Relationship Id="a" Type="r/worksheet" Target="a.xml"/>'
+                    '<Relationship Id="b" Type="r/worksheet" Target="b.xml"/></Relationships>')
+                for name, sheet in [('a',grid), ('b',second)]:
+                    archive.writestr(f'xl/{name}.xml',
+                        f'<worksheet xmlns="{SHEET_NS}"><sheetData>{sheet}</sheetData></worksheet>')
+            return data.getvalue()
+        self.incoming([('Приложения.xlsx',book('Тест')),('Приложения 2.xlsx',book('Другой'))])
+        report = self.year()
+        doc, = report['groups'][0]['files']
+        self.assertEqual(doc['name'], 'Приложения.xlsx')
+        self.assertEqual(doc['materials'], ['КРС-9'])
+        self.assertEqual([p['sheet'] for p in doc['parts']], ['КРС-9'])
+        self.assertEqual(len(report['unresolved']), 1)
+
+    def test_old_accepted_inventory_refresh_does_not_change_review_or_manual_choice(self):
+        self.incoming([('КРС-9.csv','Порода;Хозяйство;Область;Номер;Возраст отъема;205\nА;Тест;07;1;2;3'.encode())])
+        doc, = self.year()['groups'][0]['files']
+        fid = doc['id']
+        with self.reg.db as db:
+            db.execute("UPDATE files SET review='accepted' WHERE id=?",(fid,))
+            db.execute("DELETE FROM file_farm_hints WHERE file_id=?",(fid,))
+        self.assertFalse(self.year()['groups'][0]['files'])
+        self.reg.index_existing_workbook()
+        doc, = self.year()['groups'][0]['files']
+        self.assertTrue(doc['accepted'])
+        self.farms.change(self.reg,dict(self.farms.file_context(self.reg,fid),action='assign',entries=[],block=True))
+        with self.reg.db as db:
+            db.execute("UPDATE file_farm_hints SET evidence='{}' WHERE file_id=?",(fid,))
+        self.reg.index_existing_owner()
+        self.assertFalse(self.year()['groups'][0]['files'])
+        with patch('bonit.model.classify_content') as reader:
+            self.reg.index_existing_owner()
+            reader.assert_not_called()
+
+    def test_scan_proposal_is_regional_and_manual_block_survives_recognition(self):
+        from bonit import ocr
+        self.reg.db.executescript(SCHEMA)
+        row = (2,*self.row[1:5],'ООО Луговое',*self.row[6:])
+        self.br.import_book(self.reg,'scan',[row])
+        eid = self.incoming([('Скан.jpg',b'photo')],confirm=False)
+        file = self.reg.db.execute("SELECT * FROM files WHERE email_id=? AND file_format='.jpg'",(eid,)).fetchone()
+        info = ocr.evidence(['Карточка племенного хозяйства\nКБР\nООО Луговое\nМясных пород'],[1],1)
+        ocr.save(self.reg,file,info)
+        item = next(f for f in detail(self.reg,eid)['files'] if f['id']==file['id'])
+        self.assertIn('OCR',item['ocr'])
+        self.assertTrue(item['farm_proposed'])
+        self.assertFalse(any(g['files'] for g in self.year()['groups']))
+        self.reg.update_email(eid,'07','2025')
+        docs = [doc for g in self.year()['groups'] for doc in g['files']]
+        self.assertEqual([d['materials'] for d in docs],[['Карточка хозяйства']])
+        self.assertFalse(docs[0]['accepted'])
+        self.farms.change(self.reg,dict(self.farms.file_context(self.reg,file['id']),action='assign',entries=[],block=True))
+        ocr.save(self.reg,file,info)
+        self.assertFalse(any(g['files'] for g in self.year()['groups']))
+
+    def test_combined_pdf_counts_both_reports_for_one_farm_without_duplicate_file(self):
+        from bonit import ocr
+        self.reg.db.executescript(SCHEMA)
+        row = (2,*self.row[1:5],'ООО Луговое',*self.row[6:])
+        self.br.import_book(self.reg,'merged',[row])
+        eid = self.incoming([('Отчёт.jpg',b'image')])
+        file = self.reg.db.execute("SELECT * FROM files WHERE email_id=? AND file_format='.jpg'",(eid,)).fetchone()
+        with self.reg.db:
+            self.reg.db.execute("UPDATE files SET file_format='.pdf',name='Отчёт.pdf',kind='Зоотехнический отчёт' WHERE id=?",(file['id'],))
+        owner = '\nКБР\nООО Луговое\nМясных пород'
+        pages = ['Зоотехнический отчёт'+owner] + ['']*19 + ['Карточка племенного хозяйства'+owner]
+        ocr.save(self.reg,file,ocr.evidence(pages,[1,21],21))
+        doc, = self.year()['groups'][0]['files']
+        self.assertEqual(doc['id'],file['id'])
+        self.assertEqual([p['page'] for p in doc['parts']], [1,21])
+        self.assertEqual(doc['owner_pages'], [1,21])
+        self.assertCountEqual(doc['materials'], ['Карточка хозяйства','Зоотехнический отчёт'])
+        self.assertIn('21',doc['automatic'])
+        self.assertFalse(doc['accepted'])
+        with self.reg.db:
+            self.reg.db.execute('UPDATE file_ocr SET version=?',(ocr.VERSION-1,))
+        self.assertFalse(self.year()['groups'][0]['files'])
+
+    def test_shared_manual_pdf_only_shows_pages_of_selected_farm(self):
+        from bonit import ocr
+        self.reg.db.executescript(SCHEMA)
+        rows = [(2,*self.row[1:5],'ООО Луговое',*self.row[6:]),
+                (3,'07',self.row[2],'7736050003','773601001','АО Рассвет',*self.row[6:])]
+        version = self.br.import_book(self.reg,'shared',rows)['version']
+        entries = [r['id'] for r in self.br.register_rows(self.reg,version)]
+        eid = self.incoming([('Общий.jpg',b'image')])
+        f = self.reg.db.execute("SELECT * FROM files WHERE email_id=? AND file_format='.jpg'",(eid,)).fetchone()
+        with self.reg.db:
+            self.reg.db.execute("UPDATE files SET file_format='.pdf',name='Общий.pdf' WHERE id=?",(f['id'],))
+        pages = ['ООО Луговое', 'АО Рассвет', '', 'ООО Луговое']
+        ocr.save(self.reg,f,ocr.evidence(pages,[1,2,4],4))
+        self.farms.change(self.reg,dict(self.farms.file_context(self.reg,f['id']),action='assign',entries=entries))
+        expected = {'ООО Луговое':[1,4], 'АО Рассвет':[2]}
+        self.assertEqual({g['name']:g['files'][0]['owner_pages'] for g in self.year()['groups']},expected)
+        item = next(row for row in detail(self.reg,eid)['files'] if row['id']==f['id'])
+        self.assertEqual({r['name']:r['pages'] for r in item['farm_pages']},expected)
+        self.assertNotIn('mentions', item)
+        with self.reg.db:
+            self.reg.db.execute('UPDATE file_ocr SET version=?',(ocr.VERSION-1,))
+        self.assertTrue(all(not g['files'][0]['owner_pages'] for g in self.year()['groups']))
+
+    def test_old_pdf_sender_inn_is_not_a_farm(self):
+        fid = self.add(1)
+        with self.reg.db as db:
+            db.execute("UPDATE files SET file_format='.pdf',name='Документ.pdf' WHERE id=?",(fid,))
+            self.reg.store_owner(fid, {'inn':['7707083893']})
+        self.assertFalse(self.year()['groups'][0]['files'])
+
+    def test_table_legal_form_and_ambiguous_sites(self):
+        first = (2,*self.row[1:5],'Общество с ограниченной ответственностью «Восход»',*self.row[6:])
+        self.br.import_book(self.reg,'one',[first])
+        data = 'Порода;Хозяйство;Область;Номер;Возраст отъема;205\nА;ООО Восход;07;1;2;3'.encode()
+        self.incoming([('КРС-9.csv',data),('КРС-9_07_АО_Восход.csv',data)])
+        doc, = self.year()['groups'][0]['files']
+        self.assertEqual(doc['name'], 'КРС-9.csv')
+        second = (3,*first[1:4],'770702002',first[5],'Другой район',*first[7:])
+        self.br.import_book(self.reg,'two',[first,second])
+        self.assertFalse(any(g['files'] for g in self.year()['groups']))
+
+    def test_labelled_inn_and_conflicts_in_csv(self):
+        self.incoming([('Лаб-1.csv','ИНН;7707083893\nКПП;770701001'.encode()),
+                       ('Лаб-2.csv','ИНН;7707083893\nИНН;7736050003'.encode()),
+                       ('КРС-9 Тест.csv','ИНН;7736050003'.encode()),
+                       ('Лаб-4.csv','ИНН;7707083893\nКПП;777701001'.encode()),
+                       ('Лаб-5.csv','Хозяйство;Тест'.encode()),
+                       ('КРС-8 Тест.csv',b'x')])
+        self.assertCountEqual([d['name'] for d in self.year()['groups'][0]['files']],['Лаб-1.csv','Лаб-5.csv'])
+        self.assertEqual(len(self.year()['unresolved']),4)
+
+    def test_shared_workbook_counts_each_verified_form_once_and_keeps_source(self):
+        self.farms.change(self.reg,dict(self.rules,rules={self.row[2]:['Лаб-1','Лаб-2','КРС-9']}))
+        fid = self.add(1,kind='Комплект приложений')
+        with self.reg.db:
+            self.reg.db.execute("UPDATE files SET relative_name='пакет.zip/Тест/комплект.xlsx',name='комплект.xlsx',file_format='.xlsx' WHERE id=?",(fid,))
+            self.reg.store_workbook_forms(fid,[('Лаб-1','Первая'),('Лаб-2','Вторая'),('Лаб-1','Копия')])
+        g, = self.year()['groups']
+        doc, = g['files']
+        self.assertEqual(doc['id'],fid)
+        self.assertEqual(g['missing'],['КРС-9'])
+        self.assertEqual(g['accepted'],['Лаб-1','Лаб-2'])
+        regional = [f for f in region_files(self.reg.db,'07','2025')['files'] if f.get('id')==fid]
+        self.assertCountEqual([p['sheet'] for p in doc['parts']],[f['sheet'] for f in regional])
+        self.assertIn('Лаб-2',self.year()['columns']['appendices'])
+
+    def test_ambiguous_names_and_similar_names_need_review(self):
+        two = (3,*self.row[1:6],'Другой адрес',*self.row[7:])
+        self.br.import_book(self.reg,'two',[self.row,two])
+        self.incoming([('Карточка Тест.csv',b'x'),('КРС-9 Тестовый.csv',b'x')])
+        self.assertEqual(len(self.year()['unresolved']),2)
+        self.assertFalse(any(g['files'] for g in self.year()['groups']))
+
+    def test_mixed_sheet_owners_and_conflicting_activities_need_review(self):
+        sheets = [('Лаб-1', [{0: 'Хозяйство', 1: 'Тест'}, {0: 'Данные иммуногенетической экспертизы',
+                                                             1: 'Генотип системы групп крови'}]),
+                  ('Лаб-2', [{0: 'Хозяйство', 1: 'Другое'}, {0: 'По микросателлитным локусам', 1: 'BM1818', 2: 'BM1824'}])]
+        with patch('bonit.appendices.Spreadsheet.sheets', return_value=iter(sheets)):
+            self.incoming([('Приложение Тест.xlsx', b'PK\x03\x04test')])
+        doc, = self.year()['unresolved']
+        self.assertIn('несколько хозяйств',doc['reason'])
+        self.assertEqual(len(doc['parts']),2)
+        self.assign(doc['id'])
+        with self.reg.db:
+            self.reg.store_workbook_forms(doc['id'],[('КРС-3.1','Молочный'),('КРС-3.2','Мясной')])
+            self.reg.db.execute("UPDATE files SET review='accepted' WHERE id=?",(doc['id'],))
+        self.farms.change(self.reg, dict(self.rules,rules={self.row[2]:['КРС-3.1','КРС-3.2']}))
+        # Multiple owners were detected. A whole-file link must not credit every sheet.
+        self.assertEqual(self.year()['groups'][0]['accepted'],[])
+        ctx = self.farms.choices(self.reg,doc['id'])
+        parts = [dict(part,entry=self.entry) for part in ctx['editor']['links']]
+        self.farms.change(self.reg,dict(ctx,action='assign',entries=[self.entry],parts=parts,
+                                       parts_token=ctx['editor']['token']))
+        group, = self.year()['groups']
+        self.assertEqual(group['accepted'],['КРС-3.2'])
+        self.assertEqual(group['waiting'],['КРС-3.1'])
+
+    def test_completing_letter_links_each_file_and_respects_year_book(self):
+        self.reg.db.executescript(SCHEMA)
+        self.farms.change(self.reg,self.rules)
+        eid = self.incoming([('Карточка Тест.csv',b'one'),('Лаб-2 Тест.csv',b'two')],False)
+        Handler.complete_letter(None,self.reg,detail(self.reg,eid))
+        self.br.import_book(self.reg,'later',[(8,*self.row[1:5],'Другое',*self.row[6:])])
+        group, = self.year()['groups']
+        self.assertEqual(group['status'],'done')
+        self.assertEqual(len(group['files']),2)
+        self.assertEqual(sum('assigned_farm' in f for f in detail(self.reg,eid)['files']),2)
+        self.reg.operator = Operator('worker',frozenset({'12'}))
+        self.assertEqual(self.year()['groups'],[])
+        self.assertEqual(self.year()['unresolved'],[])
+
+    def test_plan_suggestions_are_editable_and_do_not_change_saved_years(self):
+        milk = 'Молочное скотоводство'
+        meat = self.row[2]
+        version = self.br.import_book(self.reg, 'two', [self.row, (3, '07', milk, *self.row[3:])])['version']
+        draft = self.year()
+        suggested = draft['suggested_rules']
+        self.assertEqual(set(suggested), {milk, meat})
+        self.assertIn('КРС-8', suggested[milk])
+        self.assertIn('КРС-9', suggested[meat])
+        self.assertNotIn('КРС-9', suggested[milk])
+        self.assertNotIn('КРС-8', suggested[meat])
+        for materials in suggested.values():
+            self.assertTrue(set(materials) <= set(self.farms.MATERIALS))
+            self.assertFalse({'Приложение', 'Комплект приложений', 'Региональный свод'} & set(materials))
+        self.assertEqual(draft['plan']['rules'], {})
+        self.assertTrue(all(not g['missing'] for g in draft['groups']))
+        edited = {milk: [code for code in suggested[milk] if code != 'КРС-8']}
+        self.farms.change(self.reg, dict(self.rules, version=version, rules=edited))
+        self.assertEqual(self.year()['plan']['rules'], edited)
+        self.assertEqual(self.year('2024')['plan']['rules'], {})
+        self.assertEqual(self.year('2024')['suggested_rules'], suggested)
+        self.assertEqual(self.farms.plan_suggestions(self.reg.db, self.version), {meat: suggested[meat]})
+
+    def test_requirements_acceptance_repeats_and_period(self):
+        self.assertEqual(self.year()['groups'][0]['status'],'unplanned')
+        self.farms.change(self.reg,self.rules)
+        self.assertEqual(self.year()['groups'][0]['status'],'missing')
+        self.assign(self.add(1,period='2026'))
+        self.assertEqual(self.year()['groups'][0]['status'],'missing')
+        self.assign(self.add(2,'pending'))
+        self.assertEqual(self.year()['groups'][0]['status'],'pending')
+        for n in (3,4):
+            self.assign(self.add(n))
+        group = self.year()['groups'][0]
+        self.assertEqual(group['status'],'done')
+        self.assertEqual(group['accepted'],[self.kind])
+        self.assertEqual(len(group['files']),3)
+        with self.assertRaises(ValueError):
+            self.farms.change(self.reg,self.rules)
+        self.farms.change(self.reg,dict(self.rules,revision=1,rules={self.row[2]:[self.kind,'КРС-8']}))
+        self.assertEqual(self.year()['groups'][0]['status'],'partial')
+
+    def test_unresolved_outside_permissions_and_stale_assignment(self):
+        fid = self.add(1)
+        self.assertEqual(len(self.year()['unresolved']),1)
+        old = self.farms.file_context(self.reg,fid)
+        self.assign(fid,'Товарное')
+        with self.assertRaises(ValueError):
+            self.farms.change(self.reg,dict(old,action='assign',entry=self.entry))
+        self.assertFalse(self.year()['unresolved'])
+        self.assertEqual([g['name'] for g in self.year()['groups'] if g['status']=='outside'],['Товарное'])
+        self.reg.operator = Operator('other',frozenset({'12'}))
+        self.assertEqual(self.year()['groups'],[])
+        with self.assertRaises(LookupError):
+            self.farms.choices(self.reg,fid)
+        with self.assertRaises(PermissionError):
+            self.farms.change(self.reg,self.rules)
+        with self.assertRaises(PermissionError):
+            self.farms.change(self.reg,dict(action='edit',entry=self.entry,name='Чужое',revision=''))
+        with self.assertRaises(ValueError):
+            self.assign(self.add(2,region='12'))
+
+    def test_excel_text_and_card_audit(self):
+        self.farms.change(self.reg,dict(action='edit',entry=self.entry,name='=1+2',address='Площадка',revision=''))
+        data = self.year()
+        self.assertEqual(data['groups'][0]['name'],'=1+2')
+        self.assertEqual(self.br.register_rows(self.reg,self.version)[0]['name'],self.row[5])
+        output = self.farms.workbook(data,[str(self.entry)])
+        with zipfile.ZipFile(io.BytesIO(output)) as book:
+            sheet = book.read('xl/worksheets/sheet1.xml')
+            self.assertIn(b'<t>=1+2</t>',sheet)
+            self.assertNotIn(b'<f>',sheet)
+        self.assertTrue(self.reg.db.execute("SELECT 1 FROM audit WHERE event='Правка карточки хозяйства'").fetchone())
+
+    def test_version_carry_forward_and_frozen_report(self):
+        from bonit import web_scans
+        from bonit.scanner import BEEF
+        self.farms.change(self.reg,dict(self.rules,rules={self.row[2]:[BEEF]}))
+        fid = self.add(1,kind=BEEF)
+        scan = dict(version=1,nobl=43,nhoz=14,farm=self.row[5],region='КБР',type='SELEX',inn=self.row[3],
+                    kpp=self.row[4],metrics={'breeds':{'1':10}},breedNames={'1':self.row[7]},district='Зольский')
+        with self.reg.db as db:
+            db.execute("UPDATE files SET file_format='.fdb' WHERE id=?",(fid,))
+            db.execute("""INSERT INTO database_scans(file_id,sha256,status,result)
+                SELECT id,sha256,'ok',? FROM files WHERE id=?""",(json.dumps(scan),fid))
+        m = web_scans.listing(self.reg)['files'][fid]['breeding']
+        self.assertEqual(self.year()['groups'][0]['status'],'pending')
+        web_scans.change(self.reg,dict(action='breeding',a=fid,entry=m['suggested'],token=m['token']))
+        self.assertEqual(self.year()['groups'][0]['status'],'done')
+        info = self.br.import_book(self.reg,'second',[(5,*self.row[1:])])
+        self.assertEqual(info['unchanged'],1)
+        self.assertEqual(self.year()['groups'][0]['status'],'done')
+        file = web_scans.inventory(self.reg)[fid]
+        self.assertIn('confirmed', self.br.resolve(self.reg.db,file,info['version']))
+        changed = self.br.import_book(self.reg,'third',[(5,*self.row[1:6],'Другой район',*self.row[7:])])
+        self.assertEqual(changed['unchanged'],0)
+        self.assertNotIn('confirmed',self.br.resolve(self.reg.db,file,changed['version']))
+        self.assertEqual(self.year()['groups'][0]['status'],'done')
+
+    def test_sites_direction_and_outside_need_separate_decisions(self):
+        second = (3, *self.row[1:6], 'Зольский район, площадка 2', *self.row[7:])
+        info = self.br.preview(self.reg, 'two', [self.row,second])
+        self.assertEqual(info['unchanged'],1)
+        self.assertEqual(self.farms.plan(self.reg.db,'2025')['latest'],self.version)
+        v = self.br.import_book(self.reg,'two',[self.row,second])['version']
+        self.entry = self.br.register_rows(self.reg,v)[0]['id']
+        self.farms.change(self.reg,dict(self.rules,version=v))
+        doc = self.add(1)
+        self.assign(doc)
+        self.assertCountEqual([g['status'] for g in self.year()['groups']],['done','missing'])
+        with self.reg.db:
+            self.reg.db.execute("UPDATE files SET direction='молочный' WHERE id=?",(doc,))
+        self.assertCountEqual([g['status'] for g in self.year()['groups']],['pending','missing'])
+        self.assign(self.add(2,'pending'),'Вне списка')
+        self.assertIn('extra_wait',[g['status'] for g in self.year()['groups']])
+        self.assertNotIn('outside',[g['status'] for g in self.year()['groups']])
+
+    def test_register_files_include_shared_documents_and_source_details_by_year(self):
+        from bonit import web_scans
+        from bonit.model import current_report_year
+
+        other = (3, *self.row[1:5], 'Второе хозяйство', 'Другой адрес', *self.row[7:])
+        version = self.br.import_book(self.reg, 'two', [self.row, other])['version']
+        first, second = [r['id'] for r in self.br.register_rows(self.reg, version)]
+        fid = self.add(1, period='2024')
+        context = self.farms.file_context(self.reg, fid)
+        self.farms.change(self.reg, dict(context, action='assign', entries=[first, second]))
+        self.assertEqual(self.farms.choices(self.reg, fid)['linked_entries'], [first, second])
+        result = web_scans.listing(self.reg, include_register=True, register_period='2024')
+        self.assertCountEqual([row['entries'] for row in result['farm_files']], [[first], [second]])
+        for group in result['farm_files']:
+            doc, = group['files']
+            self.assertEqual(doc['id'], fid)
+            self.assertEqual(doc['email_id'], self.reg.file(fid)['email_id'])
+            self.assertEqual(doc['storage_path'], str(self.reg.storage / self.reg.file(fid)['storage_path']))
+            self.assertTrue(doc['downloadable'])
+        self.assertEqual(web_scans.listing(self.reg, include_register=True, register_period='2025')['farm_files'], [])
+        future = str(current_report_year() + 1)
+        with self.assertRaises(ValueError):
+            web_scans.listing(self.reg, include_register=True, register_period=future)
+        with self.assertRaises(ValueError):
+            self.year(future)
+        with self.assertRaises(ValueError):
+            self.farms.change(self.reg, dict(self.rules, period=future))
+
+        self.reg.operator = Operator('worker', frozenset({'07'}))
+        doc = self.year('2024')['groups'][0]['files'][0]
+        self.assertEqual(doc['storage_path'], self.reg.file(fid)['storage_path'])
+        self.farms.change(self.reg, dict(self.farms.file_context(self.reg, fid), action='assign', entries=[second]))
+        self.assertEqual(self.farms.choices(self.reg, fid)['linked_entries'], [second])
+        self.assertEqual(sum(bool(g['files']) for g in self.year('2024')['groups']), 1)
+        self.reg.operator = Operator('admin', admin=True)
+        self.farms.change(self.reg, dict(self.rules, period='2024', version=version))
+        self.br.import_book(self.reg, 'three', [self.row])
+        historical = web_scans.listing(self.reg, include_register=True, register_period='2024')
+        self.assertEqual(historical['book']['id'], version)
+        self.assertEqual(historical['farm_files'][0]['entries'], [second])
+        self.reg.operator = Operator('other', frozenset({'12'}))
+        self.assertEqual(web_scans.listing(self.reg, include_register=True, register_period='2024')['farm_files'], [])
+
+
+    def shared_document(self, same=False):
+        from bonit import ocr
+        first = (2,*self.row[1:5],'ООО Луговое',*self.row[6:])
+        second = (3,'07',self.row[2],'7736050003','773601001','АО Рассвет',*self.row[6:])
+        version = self.br.import_book(self.reg,'two',[first,second])['version']
+        entries = [r['id'] for r in self.br.register_rows(self.reg,version)]
+        report = 'Зоотехнический отчёт'
+        self.rules.update(version=version, rules={first[2]:[report,self.kind]})
+        self.farms.change(self.reg, self.rules)
+        eid = self.incoming([('Общий.jpg',b'fixture')])
+        with self.reg.db as db:
+            db.execute("UPDATE files SET kind=?,review='accepted',file_format='.pdf' WHERE email_id=? AND source<>'original'",(report,eid))
+            file = db.execute("SELECT * FROM files WHERE email_id=? AND source<>'original'",(eid,)).fetchone()
+        def title(form, row):
+            return form+'\nКБР\nМясных пород\nХозяйство: '+row[5]
+        texts = [title(report,first),'',title(self.kind,first if same else second),'']
+        ocr.save(self.reg,file,ocr.evidence(texts,[1,2,3,4],4))
+        return file, entries, first, second
+
+    def test_one_file_separate_farms_and_changed_register(self):
+        file, entries, first, second = self.shared_document()
+        self.assertEqual(len(self.year()['unresolved']),1)
+        data = self.farms.choices(self.reg,file['id'])
+        self.assertEqual([p['entry'] for p in data['editor']['links']],entries)
+        self.farms.change(self.reg,dict(data,action='assign',entries=entries))
+        groups = {g['name']:g for g in self.year()['groups']}
+        self.assertEqual(groups[first[5]]['accepted'],['Зоотехнический отчёт'])
+        self.assertEqual(groups[second[5]]['accepted'],[self.kind])
+        self.assertEqual(groups[second[5]]['files'][0]['owner_pages'],[3])
+        version = self.br.import_book(self.reg,'next',[first])['version']
+        self.farms.change(self.reg,dict(self.rules,version=version,revision=1))
+        self.assertEqual(self.year()['unresolved'][0]['review_group'],'stale')
+        ctx = self.farms.file_context(self.reg,file['id'])
+        with self.assertRaisesRegex(ValueError,'Подтвердите'):
+            self.farms.change(self.reg,dict(ctx,action='assign',entries=ctx['linked_entries']))
+
+    def test_manual_confirmation_keeps_both_titles(self):
+        file, entries, first, _ = self.shared_document(same=True)
+        for manual in (False,True):
+            if manual:
+                self.farms.change(self.reg,dict(self.farms.file_context(self.reg,file['id']),
+                                                action='assign',entries=entries[:1]))
+            group = next(g for g in self.year()['groups'] if g['name']==first[5])
+            self.assertEqual(group['status'],'done')
+            self.assertEqual(group['files'][0]['owner_pages'],[1,3])
+
+    def test_part_link_ranges_are_bound_to_actual_file_and_ocr(self):
+        from bonit import ocr
+        file, entries, first, _ = self.shared_document()
+        ctx = self.farms.choices(self.reg,file['id'])
+        parts = [dict(p,last_page=p['page']+1) for p in ctx['editor']['links']]
+        data = dict(ctx,action='assign',entries=entries,parts=parts,parts_token=ctx['editor']['token'])
+        for bad in (dict(last_page=5),dict(page=0),dict(sheet='Other'),dict(entry=-1),dict(material='Форма')):
+            with self.assertRaises(ValueError):
+                self.farms.change(self.reg,dict(data,parts=[dict(parts[0],**bad),parts[1]]))
+        ocr.save(self.reg,file,ocr.evidence(['']*4,[],4))
+        with self.assertRaisesRegex(ValueError,'изменилось'):
+            self.farms.change(self.reg,data)
+        data['parts_token'] = self.farms.choices(self.reg,file['id'])['editor']['token']
+        self.farms.change(self.reg,data)
+        self.assertEqual(self.farms.choices(self.reg,file['id'])['editor']['links'],parts)
+        group = next(g for g in self.year()['groups'] if g['name']==first[5])
+        self.assertEqual(group['files'][0]['parts'][0]['last_page'],2)
+        self.assertEqual(group['accepted'],['Зоотехнический отчёт'])
+        ctx = self.farms.file_context(self.reg,file['id'])
+        self.farms.change(self.reg,dict(ctx,action='assign',clear=True))
+        self.assertFalse(self.farms.choices(self.reg,file['id'])['editor']['saved'])
+
+    def test_workbook_assign_only_actual_sheets(self):
+        self.farms.change(self.reg,self.rules)
+        fid = self.add(1,kind='Комплект приложений')
+        with self.reg.db as db:
+            db.execute("UPDATE files SET file_format='.xlsx' WHERE id=?",(fid,))
+            db.execute("INSERT OR REPLACE INTO file_workbook_forms VALUES(?,?)",
+                       (fid,'[["КРС-9","Первый"],["КРС-11","Второй"]]'))
+        ctx = self.farms.choices(self.reg,fid)
+        self.assertEqual(ctx['editor']['sheets'],['Первый','Второй'])
+        link = dict(ctx['editor']['links'][1],entry=self.entry)
+        data = dict(ctx,action='assign',entries=[self.entry],parts_token=ctx['editor']['token'])
+        with self.assertRaises(ValueError):
+            self.farms.change(self.reg,dict(data,parts=[dict(link,sheet='Третий')]))
+        self.farms.change(self.reg,dict(data,parts=[link]))
+        item = self.year()['groups'][0]['files'][0]
+        self.assertEqual(item['materials'],['КРС-11'])
+        self.assertEqual(item['parts'][0]['sheet'],'Второй')
+
+    def test_transient_ocr_failure_backoff_and_retry(self):
+        from bonit import ocr
+        from unittest.mock import patch
+        self.farms.change(self.reg,self.rules)
+        eid = self.incoming([('Уведомление.jpg',b'image')])
+        entry = self.reg.db.execute("SELECT * FROM files WHERE email_id=? AND file_format='.jpg'",(eid,)).fetchone()
+        self.assertEqual(self.year()['progress']['waiting'],1)
+        with patch.object(ocr.time,'time',return_value=1000):
+            ocr.save(self.reg,entry,{'error':True})
+            self.assertIsNone(ocr.next_job(self.reg))
+        with patch.object(ocr.time,'time',return_value=1061):
+            self.assertIsNotNone(ocr.next_job(self.reg))
+            ocr.save(self.reg,entry,{'failed':[2]},retryable=False)
+            self.assertIsNone(ocr.next_job(self.reg))
+        self.assertEqual(self.year()['progress']['failed'],1)
+        ocr.retry(self.reg,entry['id'])
+        self.assertIsNotNone(ocr.next_job(self.reg))
+        ocr.save(self.reg,entry,ocr.evidence([''],[1],1))
+        self.assertEqual(self.year()['progress']['done'],1)
+        self.assertIsNone(ocr.next_job(self.reg))
+
+    def test_shoz_only_uses_current_scan_for_same_confirmed_period(self):
+        fid = self.add(3)
+        with self.reg.db as db:
+            db.execute("UPDATE files SET file_format='.fdb' WHERE id=?",(fid,))
+            def scan():
+                return db.execute("""INSERT INTO database_scans(file_id,sha256,status)
+                    SELECT id,sha256,'ok' FROM files WHERE id=?""",(fid,)).lastrowid
+            sid = scan()
+            db.execute("INSERT INTO shoz_scan_evidence VALUES(43,14,?,?,?)",(self.row[3],self.row[4],sid))
+        item = dict(scan=dict(nobl=43,nhoz=14,inn='',farm=self.row[5],type='SELEX',metrics={}),
+                    region='07',region_confirmed=True,attempt=1,id=fid,period='2024')
+        def resolve():
+            return self.br.resolve(self.reg.db,item,self.version)
+        self.assertEqual(resolve()['label'],'Нет ИНН в SHOZ')
+        item['period'] = '2025'
+        self.assertEqual(resolve()['inn'],self.row[3])
+        with db:
+            scan()
+        self.assertEqual(resolve()['label'],'Нет ИНН в SHOZ')
+
+    def test_book_preview_retains_source_lines_across_activities(self):
+        headers = {2:'Регион',3:'Вид деятельности',4:'ИНН',5:'КПП',6:'Наименование',11:'Порода'}
+        def sheet(activity):
+            return activity, [(1,headers),(4,{2:'Кабардино-Балкарская Республика',3:activity,
+                4:self.row[3],5:self.row[4],6:'Учебное хозяйство',11:self.row[7]})]
+        sheets = [sheet('Овцеводство'),('Описание',[(1,{0:'Текст'})]),sheet(self.row[2])]
+        with patch('bonit.breeding.Spreadsheet.sheets',return_value=sheets):
+            rows = self.br.parse_book(b'book')
+        preview = self.br.preview(self.reg,'several',rows)
+        self.assertEqual(preview['total'],2)
+        self.assertEqual([s['accepted'] for s in preview['sheets']],[1,0,1])
+        version = self.br.import_book(self.reg,'several',rows)['version']
+        records = self.br.register_rows(self.reg,version)
+        self.assertEqual([(r['source_sheet'],r['line']) for r in records],[('Овцеводство',4),(self.row[2],4)])
+        with patch('bonit.breeding.Spreadsheet.sheets',return_value=sheets[:1]):
+            self.assertEqual(self.br.parse_book(b'book')[0][2],'Овцеводство')
+
+    def test_pdf_appendices_in_farm_and_region_with_one_original(self):
+        from bonit import ocr
+        from bonit.appendices import SIGNATURES
+        from bonit.web_completeness import region_files
+        codes = ['КРС-3.2','КРС-5.2']
+        self.farms.change(self.reg,dict(self.rules,rules={self.row[2]:[*codes,'Приложение']}))
+        fid = self.add(4,kind='Комплект приложений')
+        with self.reg.db as db:
+            db.execute("UPDATE files SET file_format='.pdf' WHERE id=?",(fid,))
+        text = ['\n'.join(SIGNATURES[code]) for code in codes]
+        info = ocr.evidence([text[0],'',text[1]],[3],3)
+        self.assertEqual(info['forms'],[[1,codes[0]],[3,codes[1]]])
+        ocr.save(self.reg,self.reg.file(fid),info)
+        self.assign(fid)
+        group, = self.year()['groups']
+        self.assertEqual(group['status'],'done')
+        self.assertEqual(len(group['files']),1)
+        self.assertEqual([p['page'] for p in group['files'][0]['parts']],[1,3])
+        self.assertEqual([f['form_code'] for f in region_files(db,'07','2025')['files'] if f.get('id')==fid],codes)
+
+    def test_subtype_display_uses_most_numerous_variant(self):
+        f = dict(region='07',region_confirmed=True,attempt=1,scan=dict(nobl=43,nhoz=14,region='',
+            farm=self.row[5],inn=self.row[3],kpp=self.row[4],breedNames={'1':'Ч/п голштинская',
+            '2':'Кр/пестр.голштинская'},metrics={'breeds':{'1':43,'2':1167}}))
+        result = self.br.resolve(self.reg.db,f,self.version)
+        self.assertEqual(result['breed_label'],'Кр/пестр.голштинская')
+        self.assertEqual([n for _,n in result['breakdown']],[1167,43])
+
+    def test_exact_record_reuse_excludes_ambiguous_duplicates(self):
+        self.assign(self.add(1))
+        self.assertEqual(len(self.year()['groups'][0]['files']),1)
+        self.br.import_book(self.reg,'second',[(8,*self.row[1:])])
+        self.assertEqual(len(self.year()['groups'][0]['files']),1)
+        self.br.import_book(self.reg,'third',[(8,*self.row[1:]),(9,*self.row[1:])])
+        self.assertEqual(len(self.year()['unresolved']),1)
+        self.assertEqual(len(self.year()['groups']),1)
+
+
 class RegistryStabilityTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -165,11 +855,120 @@ class RegistryStabilityTests(unittest.TestCase):
                                 expected_identity=location.identity, local_database=True,
                                 regional_storage=True, storage_guard=location.guard_storage))
 
+    def test_matrix_and_untyped_follow_region_and_year(self):
+        from bonit.web_completeness import matrix
+        with self.open_register(self.open_location()) as reg:
+            for region in ('12', '13'):
+                ident = reg.ingest(message(region.encode()), 'eml:' + region, region=region, period='2025')
+                reg.db.execute("UPDATE files SET kind='' WHERE email_id=? AND name='report.csv'", (ident,))
+            operator = SimpleNamespace(sees=lambda region: region == '12')
+            data = matrix(reg.db, operator, '2025')
+            self.assertEqual([r['region'] for r in data['rows']], ['12'])
+            self.assertEqual([r['region'] for r in data['untyped']], ['12'])
+            self.assertEqual(matrix(reg.db, operator, '2024')['untyped'], [])
+            reg.db.execute("UPDATE files SET kind='Приложение' WHERE name='report.csv'")
+            self.assertEqual(matrix(reg.db, operator, '2025')['untyped'], [])
+
+    def test_breeding_confirmation_is_scoped_and_rechecked(self):
+        from bonit import breeding
+        with closing(OperatorRegister(self.profile, self.documents, Operator('demo', admin=True))) as reg:
+            row = (2, '07', 'Мясное скотоводство', '7707083893', '770701001',
+                   'Учебное хозяйство', 'Зольский район', 'Калмыцкая', '')
+            version = breeding.import_book(reg, 'test', [row])['version']
+            scan = dict(nobl=43, nhoz=14, farm=row[5], region='', type='SELEX', inn=row[3],
+                        kpp=row[4], metrics={'breeds': {'1': 10}}, breedNames={'1': row[7]}, district='Зольский')
+            file = dict(scan=scan, region='07', region_confirmed=True, attempt=1, id='file')
+            def resolve():
+                return breeding.resolve(reg.db, file, version)
+            result = resolve()
+            decision = dict(token=result['token'], entry=result['suggested'])
+            breeding.decide(reg, file, decision)
+            self.assertEqual(resolve()['confirmed'], decision['entry'])
+            with self.assertRaises(ValueError):
+                breeding.decide(reg, file, decision)
+            scan['nobl'] += 1
+            self.assertNotIn('confirmed', resolve())
+            scan['nobl'] -= 1
+            scan['district'] = 'Другой'
+            self.assertNotIn('confirmed', resolve())
+            file['region_confirmed'] = False
+            self.assertNotIn('candidates', resolve())
+            file['region_confirmed'] = True
+            file['region'] = '12'
+            self.assertFalse(resolve()['candidates'])
+
+    def test_scan_register_only_returns_latest_permitted_rows_on_request(self):
+        from bonit import breeding, web_scans
+        with closing(OperatorRegister(self.profile, self.documents, Operator('demo', admin=True))) as reg:
+            self.assertEqual(web_scans.listing(reg, include_register=True)['entries'], [])
+            row = (2, '07', 'Мясное скотоводство', '7707083893', '770701001',
+                   'Учебное хозяйство', 'Зольский район', 'Калмыцкая', '')
+            breeding.import_book(reg, 'previous', [row])
+            breeding.import_book(reg, 'current', [(i, region, *row[2:])
+                                                  for i, region in enumerate(('07', '12', ''), 3)])
+            self.assertNotIn('entries', web_scans.listing(reg))
+
+            def lines():
+                return [r['line'] for r in web_scans.listing(reg, include_register=True)['entries']]
+
+            self.assertEqual(lines(), [3, 4, 5])
+            reg.operator = Operator('limited', frozenset({'12'}))
+            self.assertEqual(lines(), [4])
+            reg.operator = Operator('all', all_regions=True)
+            self.assertEqual(lines(), [3, 4])
+            reg.operator = Operator('none')
+            self.assertEqual(lines(), [])
+
+    def test_breeding_review_distinguishes_missing_conflict_and_two_sites(self):
+        from bonit import breeding
+        with closing(OperatorRegister(self.profile, self.documents, Operator('demo', admin=True))) as reg:
+            row = (2, '07', 'Мясное скотоводство', '7707083893', '770701001',
+                   'Учебное хозяйство', 'Зольский район, село А', 'Калмыцкая', '')
+            other = (3, *row[1:6], 'Зольский район, село Б', *row[7:])
+            version = breeding.import_book(reg, 'review', [row, other])['version']
+            scan = dict(nobl=43, nhoz=14, farm=row[5], region='', type='SELEX', inn=row[3],
+                        kpp=row[4], metrics={'breeds': {'1': 10}}, breedNames={'1': row[7]}, district='Зольский')
+            file = dict(scan=scan, region='07', region_confirmed=True, attempt=1, id='file')
+
+            def resolve():
+                return breeding.resolve(reg.db, file, version)
+
+            result = resolve()
+            self.assertTrue(result['review'])
+            self.assertEqual(result['label'], 'Несколько адресов')
+            self.assertNotIn('suggested', result)
+            first, second = result['candidates']
+            self.assertEqual(first['checks'], dict(inn='match', kpp='match', district='match', breed='match'))
+            breeding.decide(reg, file, dict(token=result['token'], entry=second['id']))
+            selected = resolve()
+            self.assertFalse(selected['review'])
+            self.assertEqual(selected['confirmed'], second['id'])
+            breeding.decide(reg, file, dict(token=selected['token'], entry=first['id']))
+            self.assertEqual(resolve()['confirmed'], first['id'])
+            breeding.decide(reg, file, dict(token=resolve()['token'], entry=None))
+            self.assertEqual(resolve(), result)
+            scan['breedNames']['1'] = 'Герефордская'
+            self.assertEqual(resolve()['label'], 'Проверьте породу')
+            self.assertEqual(resolve()['candidates'][0]['checks']['breed'], 'different')
+            scan.update(kpp='770701002', district='Другой')
+            mismatch = resolve()
+            self.assertEqual(mismatch['label'], 'Проверьте КПП')
+            self.assertEqual(mismatch['candidates'][0]['checks'],
+                             dict(inn='match', kpp='different', district='different', breed='different'))
+            with self.assertRaises(ValueError):
+                breeding.decide(reg, file, dict(token=result['token'], entry=first['id']))
+            scan.update(kpp='', district='', breedNames={})
+            self.assertEqual(resolve()['candidates'][0]['checks'],
+                             dict(inn='match', kpp='unknown', district='unknown', breed='unknown'))
+
     def test_completeness_offers_2025_and_keeps_online_receipts_separate_by_year(self):
         with self.open_register(self.open_location()) as register:
             db = register.db
-            operator = SimpleNamespace(sees=lambda region: region == '12')
-            self.assertEqual(periods(db, operator, '2026'), ['2026', '2025'])
+            from bonit.model import current_report_year
+            year = current_report_year()
+            self.assertEqual(periods(), [str(n) for n in range(year, 1999, -1)])
+            with self.assertRaises(ValueError):
+                region_files(db, '12', str(year + 1))
             files = region_files(db, '12', '2025')['files']
             self.assertTrue(any(file['status'] == 'missing' and file['form_code'] == 'КРС-3.1'
                                 for file in files))

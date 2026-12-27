@@ -5,6 +5,8 @@ import hashlib
 import json
 import uuid
 
+from . import breeding, farms
+from .model import validate_report_year
 from .scanner import BEEF, BULLS, DAIRY, STATUS, validate
 
 TITLES = {'calving': 'Последний отёл', 'milk': 'Контрольная дойка',
@@ -108,7 +110,7 @@ def metrics(scan):
 
 def inventory(reg):
     rows = reg.db.execute("""SELECT f.id,f.email_id,f.name,f.storage_path,f.sha256,f.kind,f.review,f.size,
-        e.period,e.region,e.received,e.registered,e.subject,s.id AS attempt,s.status,s.issue,
+        e.period,e.region,e.region_confirmed,e.received,e.registered,e.subject,s.id AS attempt,s.status,s.issue,
         s.result,s.finished,s.version,m.series,m.current,m.snapshot
         FROM files f JOIN emails e ON e.id=f.email_id
         LEFT JOIN database_scans s ON s.id=(SELECT MAX(id) FROM database_scans WHERE file_id=f.id)
@@ -186,7 +188,9 @@ def pair(a, b, latest):
                 and bool(a['region'] and a['period'] and a['kind'] and b['kind']) and all(f['status'] not in BUSY for f in (a,b)))
 
 
-def listing(reg):
+def listing(reg, *, include_register=False, register_period=None):
+    if register_period is not None:
+        validate_report_year(register_period)
     files = inventory(reg)
     hashes, owners = defaultdict(set), defaultdict(set)
     latest = decisions(reg)
@@ -211,13 +215,49 @@ def listing(reg):
         hashes[f['sha256']].add(ident)
         if key:
             owners[key].add(ident)
+    book = reg.db.execute('SELECT id,created FROM breeding_imports ORDER BY id DESC LIMIT 1').fetchone()
+    pinned = dict(reg.db.execute('SELECT period,version FROM farm_plans'))
+    overrides = {r['file_id']: r for r in reg.db.execute('''SELECT d.* FROM farm_documents d
+        JOIN files f ON f.id=d.file_id JOIN emails e ON e.id=f.email_id
+        WHERE e.region=d.region AND e.period=d.period AND e.region_confirmed=1 AND f.file_format='.fdb' ''')}
     for f in files.values():
+        version = pinned.get(f['period'], book['id'] if book else None)
+        manual = overrides.get(f['id'])
+        if manual:
+            linked = [manual['entry'], *farms.extra_document_entries(reg.db, f['id'])]
+            entries = [farms.translated(reg.db, entry, version) for entry in linked if entry]
+            records = [dict(record) for entry in entries if entry and (record := reg.db.execute(
+                'SELECT * FROM breeding_entries WHERE id=? AND region=?', (entry, f['region'])).fetchone())]
+            name = manual['outside'] or ', '.join(dict.fromkeys(r['name'] for r in records))
+            f['breeding'] = dict(label=('Вне перечня · ' if manual['outside'] else 'Привязано вручную · ')+name
+                                 if name else 'Перепроверьте привязку файла', manual=True,
+                                 confirmed=records[0]['id'] if records else None, candidates=records)
+        elif f['scan'].get('type') == 'SELEX' and book:
+            f['breeding'] = breeding.resolve(reg.db, f, version, archived=version!=book['id'])
+        if 'breeding' in f and book and version!=book['id']:
+            f['breeding']['archive'] = version
+        for field in ('breedNames', 'inn', 'kpp'):
+            f['scan'].pop(field, None)
         relative = f.pop('storage_path')
         path = str(reg.storage / relative) if reg.operator.admin else relative
         f['cells'] = csv_row(f, path)
         for key in ('series', 'snapshot'):
             del f[key]
-    return {'files': files, 'pairs': pairs[::-1], 'columns': CSV_COLUMNS}
+    result = {'files': files, 'pairs': pairs[::-1], 'columns': CSV_COLUMNS, 'book': dict(book) if book else None}
+    if include_register:
+        register_book = book
+        if book and register_period is not None:
+            version = pinned.get(register_period, book['id'])
+            register_book = reg.db.execute('SELECT id,created FROM breeding_imports WHERE id=?', (version,)).fetchone()
+        result['book'] = dict(register_book) if register_book else None
+        result['latest_version'] = book['id'] if book else None
+        result['entries'] = farms.directory(reg, register_book['id']) if register_book else []
+        if register_period is not None:
+            result['farm_files'] = [
+                {'entries': [row['id'] for row in group['records']], 'files': group['files']}
+                for group in farms.report(reg, register_period)['groups'] if group['records'] and group['files']
+            ]
+    return result
 
 
 def change(reg, data):
@@ -229,6 +269,8 @@ def change(reg, data):
             raise LookupError('База не найдена')
         a = files[first]
         action = data.get('action')
+        if action == 'breeding':
+            return breeding.decide(reg, a, data)
         if action == 'retry':
             if a['status'] in BUSY or a['attempt'] != data.get('attempt'):
                 raise ValueError('Состояние изменилось. Обновите список.')

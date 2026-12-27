@@ -56,6 +56,28 @@ static object Read(FbConnection db)
     try { region = db.ExecuteScalar<string>("SELECT im FROM sobl WHERE nobl=@id", new {id=owner.NOBL})?.Trim(); }
     catch (FbException) { /* SOBL is optional */ }
 
+    // Some historical databases have no tax columns or breed catalogue.
+    List<DirectoryRow>? shoz = null;
+    string? district = null;
+    Dictionary<string, string>? breedNames = null;
+    if (!bulls)
+    {
+        try
+        {
+            shoz = db.Query<DirectoryRow>(
+                "SELECT FIRST 100001 nobl,nhoz,inn,kpp FROM shoz WHERE nobl>0 AND nhoz>0 AND (inn IS NOT NULL OR kpp IS NOT NULL)")
+                .ToList();
+            if (shoz.Count > 100000) shoz = null;
+        }
+        catch (FbException) { }
+        try { district = db.ExecuteScalar<string>(
+            "SELECT s.im FROM srn s JOIN shoz h ON h.nrn=s.nrn AND h.nobl=s.nobl WHERE h.nhoz=@nhoz", new {nhoz})?.Trim(); }
+        catch (FbException) { }
+        try { breedNames = db.Query<BreedName>("SELECT npor,im FROM spor WHERE im IS NOT NULL")
+            .GroupBy(b => b.NPOR).ToDictionary(g => g.Key.ToString(), g => g.First().IM.Trim()); }
+        catch (FbException) { }
+    }
+    var own = shoz?.FirstOrDefault(h => h.NHOZ == nhoz && h.NOBL == owner.NOBL);
     var metrics = new Dictionary<string, object?>();
     void Measure(string name, Func<object?> read)
     {
@@ -80,8 +102,19 @@ static object Read(FbConnection db)
             .ToDictionary(x => x.NPOR.ToString(), x => x.CNT));
     }
     return new {version=1, type=bulls ? "BULLS" : "SELEX", nhoz, nobl=owner.NOBL,
-                farm=owner.IM?.Trim(), region, metrics};
+                farm=owner.IM?.Trim(), region, metrics, district, breedNames,
+                inn=own?.INN?.Trim(), kpp=own?.KPP?.Trim(),
+                shoz=shoz?.Select(h => new object?[]{h.NOBL,h.NHOZ,h.INN?.Trim(),h.KPP?.Trim()})};
 }
 sealed class Owner { public string? IM {get;set;} public int NOBL {get;set;} }
 sealed class Breed { public int NPOR {get;set;} public int CNT {get;set;} }
 sealed class Stock { public int GOD {get;set;} public decimal DZCNT {get;set;} }
+
+sealed class DirectoryRow
+{
+    public int NOBL { get; set; }
+    public double NHOZ { get; set; }
+    public string? INN { get; set; }
+    public string? KPP { get; set; }
+}
+sealed class BreedName { public int NPOR { get; set; } public string IM { get; set; } = ""; }

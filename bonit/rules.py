@@ -82,7 +82,7 @@ RANGE_END = re.compile(r'\s*[-–—]\s*\d{1,2}(?:[.,]\d)?(?!\d)')
 TABULAR = frozenset({'.pdf', '.xls', '.xlsx', '.xlsm', '.csv'})
 INDEPENDENT_FORMS = {'КРС-8', 'КРС-9'}
 KNOWN_FORMS = ({f'КРС-{number}.{index}' for number in range(1, 7) for index in (1, 2)}
-               | {f'КРС-{number}' for number in range(7, 11)} | {f'Лаб-{number}' for number in range(1, 7)})
+               | {f'КРС-{number}' for number in range(7, 12)} | {f'Лаб-{number}' for number in range(1, 7)})
 
 
 def tokens(value):

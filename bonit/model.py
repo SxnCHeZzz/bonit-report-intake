@@ -12,7 +12,7 @@ import unicodedata
 import uuid
 import zipfile
 from contextlib import closing, suppress
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .appendices import CAP as WORKBOOK_LIMIT, EXCEL, EXTENSIONS as CONTENT_EXTENSIONS, classify_content, workbook_appendices
@@ -34,6 +34,7 @@ STAGE_LIMIT = 40 * 1024**3
 UNINDEXED_WORKBOOK = """x.file_id IS NULL AND f.file_format IN ('.xlsx', '.xlsm', '.xls')
     AND f.state='stored' AND f.form_code='' AND f.kind IN ('', 'Приложение', 'Комплект приложений')
     AND f.review IN ('accepted', 'pending') AND f.source<>'original' AND f.archive_state=''"""
+OWNER_INDEX_VERSION = 3
 UPLOAD_DEPTH = 20
 UPLOAD_PATH_LIMIT = 2048
 MARKER = '.bonit-storage'
@@ -81,6 +82,19 @@ def upload_relative_path(value, original):
 
 def visible_name(name):
     return ''.join(char for char in name if unicodedata.category(char) not in {'Cc', 'Cf'})
+
+
+FIRST_REPORT_YEAR = 2000
+
+
+def current_report_year():
+    return datetime.now(timezone(timedelta(hours=3))).year
+
+
+def validate_report_year(period):
+    last = current_report_year()
+    if not re.fullmatch(r'[0-9]{4}', period) or not FIRST_REPORT_YEAR <= int(period) <= last:
+        raise ValueError(f'Укажите отчётный год от {FIRST_REPORT_YEAR} до {last}')
 
 
 def attachment_label(name):
@@ -422,8 +436,10 @@ class Register:
                     return False
             except (OSError, ValueError):
                 return False
-        result = classify_content(path, row['name'], row['relative_name'], row['file_format'])
+        owner = {}
+        result = classify_content(path, row['name'], row['relative_name'], row['file_format'], owner=owner)
         with self.db:
+            self.store_owner(row['id'], owner)
             if row['file_format'] in EXCEL:
                 self.store_workbook_forms(row['id'], result.sheets if result else ())
             if result:
@@ -443,12 +459,45 @@ class Register:
         self.db.execute('INSERT OR REPLACE INTO file_workbook_forms(file_id,sheets) VALUES (?,?)',
                         (file_id, json.dumps(sheets, ensure_ascii=False)))
 
+    def store_owner(self, file_id, owner):
+        hints = dict(owner, version=OWNER_INDEX_VERSION)
+        self.db.execute('INSERT OR REPLACE INTO file_farm_hints VALUES(?,?)',
+                        (file_id, json.dumps(hints, ensure_ascii=False)))
+
+    def index_existing_owner(self):
+        """Refresh one old attachment per maintenance pass without reclassifying it."""
+        row = self.db.execute("""SELECT f.*, x.file_id AS indexed FROM files f
+            LEFT JOIN file_farm_hints h ON h.file_id=f.id
+            LEFT JOIN file_workbook_forms x ON x.file_id=f.id
+            WHERE f.state='stored' AND f.source<>'original' AND f.archive_state=''
+              AND f.review IN ('accepted','pending') AND f.size<=?
+              AND f.file_format IN ('.xlsx','.xlsm','.xls','.csv','.pdf')
+              AND coalesce(json_extract(h.evidence,'$.version'),0) <
+                  CASE WHEN f.file_format IN ('.xlsx','.xlsm','.xls') THEN ? ELSE 2 END
+            ORDER BY f.rowid LIMIT 1""", (WORKBOOK_LIMIT, OWNER_INDEX_VERSION)).fetchone()
+        if row is None:
+            return
+        self.verify_storage()
+        owner = {'incomplete': True}
+        result = None
+        with suppress(OSError, ValueError):
+            path = self.file_path(row)
+            if (path.is_file() and not path.is_symlink() and path.stat().st_size == row['size']
+                    and digest(path) == row['sha256']):
+                hints = {}
+                result = classify_content(path, row['name'], row['relative_name'], row['file_format'], owner=hints)
+                owner = hints
+        with self.db:
+            self.store_owner(row['id'], owner)
+            if row['indexed'] is None and result and result.sheets:
+                self.store_workbook_forms(row['id'], result.sheets)
+
     def index_existing_workbook(self):
         row = self.db.execute(f"""SELECT f.* FROM files f
             LEFT JOIN file_workbook_forms x ON x.file_id=f.id
             WHERE {UNINDEXED_WORKBOOK} AND f.size<=? ORDER BY f.rowid LIMIT 1""", (WORKBOOK_LIMIT,)).fetchone()
         if row is None:
-            return
+            return self.index_existing_owner()
         self.verify_storage()
         sheets = ()
         with suppress(OSError, ValueError):
@@ -1070,8 +1119,8 @@ class Register:
     def update_email(self, ident, region, period, *, web=False):
         if region and not re.fullmatch(r'\d{2,3}', region):
             raise ValueError('Введите двух- или трёхзначный код региона')
-        if period and not re.fullmatch(r'20\d\d', period):
-            raise ValueError('Введите отчётный год')
+        if period:
+            validate_report_year(period)
         row, _, _ = self.detail(ident, classify=False)
         changed = (row['region'], row['period']) != (region, period)
         with self.db:

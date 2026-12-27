@@ -13,9 +13,11 @@ import uuid
 from contextlib import closing
 from email.message import EmailMessage
 from http.cookiejar import CookieJar
+from io import BytesIO
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import HTTPCookieProcessor, ProxyHandler, Request, build_opener
+from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from bonit import __version__, update_transaction as transaction
@@ -57,6 +59,56 @@ def login(url, setup=False):
                 raise
             error.close()
             time.sleep(0.2)
+
+
+def check_register(opener, url):
+    """Use the installed server to import an XLSX, save a plan and export a gap."""
+    book = BytesIO()
+    activity = 'Мясное скотоводство'
+    with ZipFile(book, 'w') as archive:
+        archive.writestr('xl/workbook.xml', '''
+            <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+                xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+              <sheets><sheet name="Test" r:id="r1"/></sheets>
+            </workbook>''')
+        archive.writestr('xl/_rels/workbook.xml.rels', '''
+            <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+              <Relationship Id="r1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet"
+                  Target="worksheets/sheet1.xml"/>
+            </Relationships>''')
+        rows = [
+            ('Регион', 'Вид деятельности', 'ИНН', 'КПП', 'Наименование', 'Порода'),
+            ('Ростовская область', activity, '7707083893', '770701001', 'Учебное хозяйство', 'Калмыцкая'),
+        ]
+        sheet = '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+        for number, row in enumerate(rows, 1):
+            sheet += f'<row r="{number}">'
+            for col, value in zip('CDEFGL', row):
+                sheet += f'<c r="{col}{number}" t="inlineStr"><is><t>{value}</t></is></c>'
+            sheet += '</row>'
+        archive.writestr('xl/worksheets/sheet1.xml', sheet + '</sheetData></worksheet>')
+
+    def post(path, body, content_type='application/json'):
+        request = Request(url + path, body, {'X-Bonit-Request': 'workspace', 'Content-Type': content_type})
+        with opener.open(request, timeout=15) as response:
+            return response.read()
+
+    imported = json.loads(post('/api/breeding/import', book.getvalue(), 'application/octet-stream'))
+    with opener.open(url + '/api/farms/2025', timeout=15) as response:
+        draft = json.load(response)
+    require('КРС-9' in draft['suggested_rules'][activity], 'Missing beef cattle requirements')
+    rules = {activity: ['КРС-9']}
+    post('/api/farms', json.dumps(dict(action='plan', period='2025', version=imported['version'],
+                                       revision=draft['plan']['revision'], rules=rules)).encode())
+    with opener.open(url + '/api/farms/2025', timeout=15) as response:
+        report = json.load(response)
+    group, = report['groups']
+    require(group['region'] == '61' and group['missing'] == ['КРС-9'], 'Incorrect farm coverage')
+    selection = dict(ids=[str(group['id'])], snapshot=report['snapshot'])
+    exported = post('/api/farms/2025/xlsx', json.dumps(selection).encode())
+    with ZipFile(BytesIO(exported)) as archive:
+        require('КРС-9'.encode() in archive.read('xl/worksheets/sheet1.xml'), 'Missing form in the export')
+    print('Installed breeding register, annual plan and XLSX export verified.')
 
 
 def import_message(opener, url):
@@ -172,6 +224,7 @@ def main(installer, work):
         try:
             wait_health(url)
             client = login(url, setup=True)
+            check_register(client, url)
             ident = import_message(client, url)
             original = read_message(client, url, ident)
         finally:

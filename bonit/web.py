@@ -21,14 +21,16 @@ from datetime import datetime, timezone
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
-from . import __version__, imap, scanner, web_scans, web_completeness, web_config, web_mail
+from . import __version__, breeding, farms, imap, scanner, web_scans, web_completeness, web_config, web_mail
 from .appendices import SIGNATURES
 from .archives import CHUNK, MAX_FILE
+from . import ocr
 from .layout import regional_candidates
 from .message import web_link
-from .model import INTEGRITY_ISSUE, MAX_EMAIL, MISSING_FILE, Register, attachment_label, upload_relative_path
+from .model import (INTEGRITY_ISSUE, MAX_EMAIL, MISSING_FILE, Register, attachment_label,
+                    upload_relative_path, validate_report_year)
 from .register_export import EXPORTS, STATUS_LABELS, export_csv, publish_snapshot
 from .regions import REGIONS, region_label
 from .rules import KINDS
@@ -40,8 +42,8 @@ from .web_storage import check_storage, choose_windows_folder, folder_options
 from .web_registry import RegistryLocation, default_database, migrate_registry
 
 STATIC = Path(__file__).with_name('web_static')
-REPORT_FORMS = ('КРС-3', 'КРС-5', 'КРС-6', *(code for code in SIGNATURES if code not in {'КРС-8', 'КРС-9'}))
-ASSETS = {'/scans': ('index.html', 'text/html'), '/scans.js': ('scans.js', 'text/javascript'),
+REPORT_FORMS = ('КРС-3', 'КРС-5', 'КРС-6', 'КРС-11', *(code for code in SIGNATURES if code not in {'КРС-8', 'КРС-9'}))
+ASSETS = {'/farms.js': ('farms.js', 'text/javascript'), '/coverage.js': ('coverage.js', 'text/javascript'), '/scans': ('index.html', 'text/html'), '/scans.js': ('scans.js', 'text/javascript'),
           '/scan_sheet.js': ('scan_sheet.js', 'text/javascript'),
           '/': ('index.html', 'text/html'), '/completeness': ('index.html', 'text/html'), '/app.css': ('app.css', 'text/css'),
           '/app.js': ('app.js', 'text/javascript'), '/theme.js': ('theme.js', 'text/javascript'),
@@ -92,6 +94,7 @@ def link_waiting(register, ident):
 def letter_summary(register, row):
     result = {key: row[key] for key in ('id', 'subject', 'sender', 'region', 'period', 'received', 'sent', 'registered', 'revision')}
     result['subject'] = attachment_label(row['subject'])
+    result['region_confirmed'] = bool(row['region_confirmed'])
     result.update(letter_flags(register, row['id']))
     result['region_name'] = region_label(row['region'])
     return result
@@ -99,10 +102,14 @@ def letter_summary(register, row):
 
 def inbox(register, operator):
     result = []
+    failed = {r[0]:r[1] for r in register.db.execute("""SELECT f.email_id,count(*) FROM ocr_retries t
+        JOIN files f ON f.id=t.file_id WHERE f.state='stored' AND f.review IN ('pending','accepted')
+        GROUP BY f.email_id""")}
     for row in register.inbox():
         if not operator.sees(row['region']):
             continue
         item = letter_summary(register, row)
+        item['ocr_errors'] = failed.get(row['id'], 0)
         item['files'] = row['count_files']
         item['links'] = row['count_links']
         status = row['registry_status']
@@ -145,11 +152,53 @@ def detail(register, ident, *, include_audit=False):
                 changes[record['object_id']] = actor
         result['approval'] = approvals.get(ident) if result['completed'] else None
         result['last_change'] = changes.get(ident)
+    automatic = farms.letter_matches(register, mail)
+    scans = {r['id']: json.loads(r['evidence']) for r in register.db.execute(
+        """SELECT f.id,o.evidence FROM files f JOIN file_ocr o ON o.file_id=f.id AND o.sha256=f.sha256
+           WHERE f.email_id=? AND o.version=?""", (ident,ocr.VERSION))}
+    failures = {r['file_id']:dict(r) for r in register.db.execute("""SELECT t.* FROM ocr_retries t
+        JOIN files f ON f.id=t.file_id WHERE f.email_id=?""", (ident,))}
+    assigned, entries = {}, {}
+    for record in register.db.execute("""WITH assignments AS (
+            SELECT file_id,entry,outside FROM farm_documents WHERE region=? AND period=?
+            UNION ALL
+            SELECT a.file_id,a.entry,'' FROM farm_document_entries a
+            JOIN farm_documents d ON d.file_id=a.file_id WHERE d.region=? AND d.period=?
+        ) SELECT a.file_id,a.entry,coalesce(c.name,b.name,a.outside) AS name
+        FROM assignments a JOIN files f ON f.id=a.file_id
+        LEFT JOIN breeding_entries b ON b.id=a.entry LEFT JOIN farm_cards c ON c.entry=a.entry
+        WHERE f.email_id=? ORDER BY name""", (mail['region'],mail['period'],mail['region'],mail['period'],ident)):
+        if record['name']:
+            fid = record['file_id']
+            assigned.setdefault(fid, []).append(record['name'])
+            if record['entry']:
+                entries.setdefault(fid, []).append(record['entry'])
+    manual_pages = farms.letter_pages(register, mail, entries, scans) if entries else {}
     result['files'] = []
     for row in files:
         item = {key: row[key] for key in ('id', 'parent_id', 'link_id', 'source', 'name', 'relative_name', 'size', 'file_format',
                 'state', 'archive_state', 'kind', 'direction', 'qualifier', 'form_code', 'review', 'evidence')}
         item['name'] = attachment_label(row['name'])
+        if row['id'] in scans:
+            item['ocr'] = ocr.status(scans[row['id']])
+            if row['id'] in failures:
+                item['ocr_error'] = failures[row['id']]
+        elif (row['file_format'] in ocr.FORMATS and row['state']=='stored'
+              and row['review'] in ('pending','accepted') and not row['archive_state']):
+            if row['file_format'] in ocr.IMAGES and row['size'] > ocr.CAP:
+                item['ocr'] = 'Больше 24 МБ. Проверьте вручную'
+            else:
+                item['ocr'] = 'Ожидает распознавания' if ocr.engine() else 'Распознавание недоступно'
+        if row['id'] in assigned:
+            item['assigned_names'] = list(dict.fromkeys(assigned[row['id']]))
+            item['assigned_farm'] = ', '.join(item['assigned_names'])
+            if row['file_format']=='.pdf' and row['id'] in manual_pages:
+                item['farm_pages'] = manual_pages[row['id']]
+        elif row['id'] in automatic:
+            match = automatic[row['id']]
+            item.update(assigned_farm=match['name'], farm_reason=match['reason'],
+                        farm_proposed=not mail['region_confirmed'], owner_pages=match['owner_pages'],
+                        farm_sections=match['sections'])
         if row['file_format'] == '.fdb':
             scan = register.db.execute('SELECT status FROM database_scans WHERE file_id=? ORDER BY id DESC LIMIT 1',
                                        (row['id'],)).fetchone()
@@ -193,6 +242,7 @@ class Workspace(ThreadingHTTPServer):
         self.lock = threading.RLock()
         self.stop = threading.Event()
         self.scan_worker = None
+        self.ocr_worker = None
         self.mail_cancel = threading.Event()
         self.wake = threading.Event()
         self.secret = ''
@@ -262,6 +312,9 @@ class Workspace(ThreadingHTTPServer):
                 scanner.initialize(reg.db)
             self.scan_worker = threading.Thread(target=scanner.loop, args=(self,), daemon=True)
             self.scan_worker.start()
+            if binary := ocr.engine():
+                self.ocr_worker = threading.Thread(target=ocr.loop, args=(self, binary), daemon=True)
+                self.ocr_worker.start()
 
     @property
     def storage(self):
@@ -411,6 +464,8 @@ class Workspace(ThreadingHTTPServer):
         super().server_close()
         if self.scan_worker is not None:
             self.scan_worker.join()
+        if self.ocr_worker is not None:
+            self.ocr_worker.join()
         self.updates.close()
         if self.worker is not None:
             self.worker.join()
@@ -645,10 +700,25 @@ class Handler(BaseHTTPRequestHandler):
         with self.server.lock, self.server.register(self.operator) as register:
             if path == '/api/inbox':
                 response = inbox(register, self.operator)
-            elif path == '/api/scans':
-                response = web_scans.listing(register)
+            elif path in ('/api/scans', '/api/scans/register'):
+                include_register = path == '/api/scans/register'
+                query = parse_qs(urlsplit(self.path).query, keep_blank_values=True) if include_register else {}
+                response = web_scans.listing(register, include_register=include_register,
+                                             register_period=query.get('year', [None])[0])
+            elif match := re.fullmatch(r'/api/farms/(20[0-9]{2})', path):
+                response = farms.report(register, match[1])
+            elif match := re.fullmatch(r'/api/farms/file/([a-f0-9]{32})', path):
+                response = farms.choices(register, match[1])
+            elif match := re.fullmatch(r'/api/farms/activities/([0-9]{1,10})', path):
+                self.require_admin()
+                response = farms.activities(register.db, int(match[1]))
+            elif match := re.fullmatch(r'/api/farms/suggestions/([0-9]{1,10})', path):
+                self.require_admin()
+                response = farms.plan_suggestions(register.db, int(match[1]))
             elif path == '/api/completeness':
-                response = {'periods': web_completeness.periods(register.db, self.operator, web_mail.previous_year())}
+                response = {'periods': web_completeness.periods()}
+            elif match := re.fullmatch(r'/api/completeness/(20[0-9]{2})', path):
+                response = web_completeness.matrix(register.db, self.operator, match[1])
             elif match := re.fullmatch(r'/api/completeness/(20[0-9]{2})/([0-9]{2,3})', path):
                 period, region = match.groups()
                 if region not in REGIONS or not self.operator.sees(region):
@@ -658,7 +728,7 @@ class Handler(BaseHTTPRequestHandler):
                 response = {'kinds': KINDS, 'report_forms': REPORT_FORMS,
                             'regions': {code: name for code, name in REGIONS.items()
                             if self.operator.sees(code)}, 'admin': self.operator.admin, 'can_triage': self.operator.sees(''),
-                            'default_period': web_mail.previous_year()}
+                            'default_period': web_mail.previous_year(), 'periods': web_completeness.periods()}
             elif path == '/api/settings':
                 self.require_admin()
                 profile = web_mail.profile_settings(register)
@@ -768,12 +838,29 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get('X-Bonit-Request') != 'workspace':
             self.json({'error': 'Недопустимый источник запроса'}, 403)
             return
+        if path in ('/api/breeding/import','/api/breeding/preview'):
+            self.require_admin()
+            with self.server.import_lock:
+                content = self.read_request_body(self.length(24 * 1024**2))
+                entries = breeding.parse_book(content)
+                with self.server.lock, self.server.register(self.operator) as register:
+                    digest = hashlib.sha256(content).hexdigest()
+                    if path.endswith('/preview'):
+                        result = breeding.preview(register, digest, entries)
+                    else:
+                        previous = register.db.execute('SELECT max(id) FROM breeding_imports').fetchone()[0] or 0
+                        if self.headers.get('X-Bonit-Previous', str(previous)) != str(previous):
+                            raise ValueError('Версия племрегистра изменилась. Выберите книгу ещё раз.')
+                        result = breeding.import_book(register, digest, entries)
+            self.json(result)
+            return
         upload = re.fullmatch(r'/api/(eml|letters/([a-f0-9]{32})/upload(?:/(\d{1,12}))?)', path)
         if upload:
             self.upload(upload[2], int(upload[3]) if upload[3] else None)
             return
         try:
-            data = json.loads(self.read_request_body(self.length(64 * 1024)))
+            limit = 4 * 1024**2 if re.fullmatch(r'/api/farms/20[0-9]{2}/xlsx', path) else 64 * 1024
+            data = json.loads(self.read_request_body(self.length(limit)))
         except (ValueError, UnicodeError) as error:
             raise ValueError('Не удалось прочитать параметры запроса') from error
         if not isinstance(data, dict):
@@ -826,6 +913,22 @@ class Handler(BaseHTTPRequestHandler):
         with guard, self.server.lock, self.server.register(self.operator) as register:
             if path == '/api/scans':
                 response = web_scans.change(register, data)
+            elif match := re.fullmatch(r'/api/files/([a-f0-9]{32})/retry-ocr',path):
+                file = register.file(match[1])
+                self.require_letter(register, file['email_id'])
+                if not ocr.engine():
+                    raise ValueError('Распознавание недоступно на сервере')
+                response = ocr.retry(register, match[1])
+            elif path == '/api/farms':
+                response = farms.change(register, data)
+            elif match := re.fullmatch(r'/api/farms/(20[0-9]{2})/xlsx', path):
+                report = farms.report(register, match[1])
+                if data.get('snapshot') != report['snapshot']:
+                    raise ValueError('Отчёт изменился. Проверьте обновлённый список и повторите выгрузку.')
+                content = farms.workbook(report, data.get('ids'))
+                self.reply(content, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                           disposition=f'attachment; filename="Bonit-{match[1]}.xlsx"')
+                return
             elif path == '/api/mail-check':
                 self.server.request_mail_check(web_mail.profile_settings(register))
                 response = {'ok': True}
@@ -1010,8 +1113,7 @@ class Handler(BaseHTTPRequestHandler):
         profile['period'] = str(data.get('period') or profile['period'] or web_mail.previous_year()).strip()
         profile['minutes'] = 0
         profile['descendants'] = bool(data.get('descendants', profile['descendants']))
-        if not re.fullmatch(r'20[0-9]{2}', profile['period']):
-            raise ValueError('Выберите отчётный год')
+        validate_report_year(profile['period'])
         if len(profile['folder']) > 1024 or (folder_key and not re.fullmatch(r'(?:[a-f0-9]{2}){1,1024}', folder_key)):
             raise ValueError('Выберите папку в списке почты')
         if self.server.mail_busy or self.server.uploading_letters:

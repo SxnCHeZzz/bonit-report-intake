@@ -5,10 +5,9 @@ import imaplib
 import re
 from contextlib import ExitStack, closing
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
 
 from . import imap
-from .model import MAX_EMAIL, Register
+from .model import MAX_EMAIL, Register, current_report_year
 
 WEB_DEFAULTS = {'folder': '', 'minutes': 0, 'descendants': False}
 
@@ -25,7 +24,7 @@ def profile_settings(register):
 
 
 def previous_year():
-    return str(datetime.now(timezone(timedelta(hours=3))).year - 1)
+    return str(current_report_year() - 1)
 
 
 def list_folders(profile, secret):

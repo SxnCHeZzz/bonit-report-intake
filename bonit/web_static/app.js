@@ -14,7 +14,7 @@ const updater = { status: null, revision: 0 };
 const updateDialog = $('#update-dialog');
 const updateInstallPhases = new Set(['downloading', 'draining', 'backup', 'installing', 'verifying', 'rolling_back']);
 const updateOutcomePhases = new Set(['restarted', 'failed']);
-const statusOptions = [['all', 'Все письма'], ['action', 'К обработке'], ['cloud', 'Ожидают файлы'], ['done', 'Обработаны']];
+const statusOptions = [['all', 'Все письма'], ['action', 'К обработке'], ['cloud', 'Ожидают файлы'], ['done', 'Обработаны'], ['verify', 'Уточнить регион или год'], ['ocr', 'Ошибки OCR']];
 const entities = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (char) => entities[char]);
 const option = (value, label, current) => `<option value="${esc(value)}" ${current === value ? 'selected' : ''}>${esc(label)}</option>`;
@@ -109,6 +109,9 @@ function notice(message, error = false, progress = null) {
 }
 
 function matchesStatus(row, filter) {
+  if (filter === 'verify') return !row.informational && (!row.period ||
+    ((!state.verifyYear || row.period===state.verifyYear) && (!row.region || !row.region_confirmed)));
+  if (filter === 'ocr') return !!row.ocr_errors;
   return filter === 'all' || (filter === 'action' ? row.status !== 'done' : row.status === filter);
 }
 
@@ -128,7 +131,7 @@ function renderQueue() {
   triage.hidden = !state.catalog.can_triage;
   triage.setAttribute('aria-pressed', $('#region-filter').value === 'unknown');
   triage.querySelector('.count').textContent = state.inbox.filter((row) => !row.region).length;
-  $('#metrics').innerHTML = statusOptions.map(([filter, title]) => `<button type="button" class="metric" data-action="filter" data-id="${filter}" aria-pressed="${currentStatus === filter}"><span>${title}</span><strong>${state.inbox.filter((row) => matchesStatus(row, filter)).length}</strong></button>`).join('');
+  $('#metrics').innerHTML = statusOptions.filter(([k]) => !['verify','ocr'].includes(k) || currentStatus===k || state.inbox.some(r => matchesStatus(r,k))).map(([filter, title]) => `<button type="button" class="metric" data-action="filter" data-id="${filter}" aria-pressed="${currentStatus === filter}"><span>${title}</span><strong>${state.inbox.filter((row) => matchesStatus(row, filter)).length}</strong></button>`).join('');
   const rows = visibleLetters();
   $('#queue-count').textContent = rows.length;
   if (!rows.length) {
@@ -196,7 +199,7 @@ async function openLetter(id, reveal = false, preserve = false) {
     workspace.classList.remove('show-letter');
     state.letter = null;
     const emptyMessage = state.catalog.admin ? 'Импортируйте письмо EML или подключите почту в настройках.' : 'Здесь появятся письма по вашим регионам.';
-    letterPanel.innerHTML = `<div class="empty"><h2>${state.inbox.length ? 'Выберите письмо' : 'Пока нет писем'}</h2><p>${state.inbox.length ? 'Откройте письмо в очереди, чтобы увидеть файлы и ссылки.' : emptyMessage}</p>${!state.inbox.length && state.catalog.admin ? button('Импортировать письмо', 'import', 'secondary') : ''}</div>`;
+    letterPanel.innerHTML = `<div class="empty"><h2>${state.inbox.length ? 'Выберите письмо' : 'Пока нет писем'}</h2><p>${state.inbox.length ? 'Откройте письмо в очереди, чтобы увидеть файлы и ссылки.' : emptyMessage}</p></div>`;
     letterPanel.setAttribute('aria-busy', 'false');
     return;
   }
@@ -251,11 +254,17 @@ function fileRow(file, attention = false) {
   const problem = file.issue || (fileHasStorageIssue(file) ? 'Файл ещё не готов к учёту' : attention ? file.classification_problem : '');
   const review = pending && !file.review_problem && stored ? 'Готов к подтверждению' :
     { accepted: 'Принят', duplicate: 'Повтор', previous: 'Предыдущая редакция' }[file.review];
+  const error=file.ocr_error;
+  const retry=error?.retry_at ? 'Повтор в '+new Date(error.retry_at*1000).toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit'}) : 'Нужна проверка';
   const metadata = [label, file.form_code !== file.kind ? file.form_code : '', file.direction,
-    file.document ? sourceLabels[file.source] : '', review, fileSize(file.size)];
+    file.document ? sourceLabels[file.source] : '', file.ocr || '', file.farm_reason ? (file.farm_proposed?'Предложено · ':'')+file.assigned_farm+' ('+file.farm_reason.toLowerCase()+')' : file.assigned_farm,
+    review, fileSize(file.size)];
   return `<div class="file-row${attention ? ' needs-attention' : ''}">
     <div class="object"><div class="object-copy">
       <strong>${esc(file.name)}</strong><small>${esc(metadata.filter(Boolean).join(' · '))}</small>
+      ${file.owner_pages?.length?farmPageLinks(file):''}
+      ${(file.farm_pages||[]).map(f=>farmPageLinks({...file,owner_pages:f.pages,farm_sections:f.sections},'',false,f.name)).join('')}
+      ${error ? `<small class="file-issue">${esc(error.reason)} · Попыток ${error.attempts} · ${esc(retry)}</small>` : ''}
       ${stored && file.scan ? `<a href="/scans?file=${esc(file.id)}">ScanFDB · ${esc(file.scan)} →</a>` : ''}
       ${approvalBlock(file.approval, 'Подтвердил файл', true)}
       ${file.last_change ? `<small>${esc(approvalLabel(file.last_change, file.last_change.event))}</small>` : ''}
@@ -264,10 +273,12 @@ function fileRow(file, attention = false) {
     </div></div>
     <div class="inline-actions">
       ${attention && file.document && stored ? button('Уточнить', 'file-edit', 'secondary', file.id) : ''}
+      ${error && stored && ['pending','accepted'].includes(file.review) ? button('Повторить OCR','ocr-retry','secondary',file.id) : ''}
       ${fileHasStorageIssue(file) && file.state !== 'hold' ? button('Повторить', 'file-retry', 'secondary', file.id) : ''}
       ${stored || file.document ? `<details class="file-actions"><summary>Действия</summary><div class="inline-actions">
         ${stored && file.file_format === '.pdf' && file.size <= 80 * 1048576 ? `<a class="button quiet" target="_blank" rel="noopener" href="/api/files/${file.id}">Открыть PDF ↗</a>` : ''}
         ${stored ? `<a class="button quiet" href="/api/files/${file.id}/source" download>Скачать исходник ↓</a>` : ''}
+        ${file.document && stored ? button(file.assigned_farm?'Изменить хозяйство':'Привязать хозяйство','farm-assign','quiet',file.id) : ''}
         ${file.document && !(attention && stored) ? button('Изменить тип', 'file-edit', 'quiet', file.id) : ''}
         ${pending && stored && !file.review_problem ? button('Принять отдельно', 'file-accept', 'quiet', file.id) : ''}
       </div></details>` : ''}
@@ -359,9 +370,10 @@ function renderLetter(preserve = false) {
     file.document && file.review === 'pending' && file.classification_problem);
   const attention = new Set([...storageIssues, ...classificationIssues].map((file) => file.id));
   const blockers = [];
+  const farmsInLetter=[...new Set(row.files.filter(f=>f.document && f.assigned_farm).flatMap(f=>f.assigned_names||[f.assigned_farm]))];
   const needsRegion = !row.region || !row.period || row.region_conflict;
   const regionAction = Object.keys(state.catalog.regions).length
-    ? button(!row.region ? 'Назначить регион' : needsRegion ? 'Уточнить регион и год' : 'Изменить', 'region', needsRegion ? 'secondary' : 'quiet')
+    ? button(!row.region ? 'Назначить регион' : needsRegion ? 'Уточнить регион и год' : !row.region_confirmed ? 'Подтвердить регион и год' : 'Изменить', 'region', needsRegion || !row.region_confirmed ? 'secondary' : 'quiet')
     : '<small>Регион может назначить администратор</small>';
   if (needsRegion) blockers.push(row.region_conflict ? 'Есть разные варианты региона. Уточните регион и год.' : 'Укажите регион и отчётный год.');
   if (row.layout_pending) blockers.push(row.layout_issue || 'Файлы ожидают раскладки по папкам.');
@@ -387,6 +399,7 @@ function renderLetter(preserve = false) {
     ${approvalBlock(row.approval, 'Обработал письмо')}
     ${row.last_change ? `<p class="metadata">${esc(approvalLabel(row.last_change, row.last_change.event))}</p>` : ''}
     <div class="region-strip"><div><small>Регион и отчётный год</small><strong>${esc(row.region_name || 'Регион не определён')}${row.period ? ` · ${esc(row.period)}` : ' · год не указан'}</strong></div>${regionAction}</div>
+    ${farmsInLetter.length?`<p class="metadata farm-names">${row.region_confirmed?'Хозяйства':'Предложенные хозяйства'} · ${esc(farmsInLetter.slice(0,3).join(', '))}${farmsInLetter.length>3?' и ещё '+(farmsInLetter.length-3):''}</p>`:''}
     <details class="mail-body" ${bodyOpen || originalIssues.length ? 'open' : ''}><summary>Исходное письмо</summary>
       <p class="body-text">${esc(row.body || 'В письме нет текста.')}</p>
       ${row.files.filter((file) => file.source === 'original' && file.state === 'stored').map((file) => `<a class="button quiet" href="/api/files/${file.id}/source" download>Скачать EML ↓</a>`).join('')}
@@ -413,7 +426,7 @@ function renderRegistryRow(row, file) {
     <span aria-hidden="true">${symbol}</span> ${esc(file.status_name)}</span>`;
 }
 
-function showRegistryFile(file, region, name, period, row) {
+function showRegistryFile(file, region, name, period, row, refresh) {
   const receiptDate = formatMailDate(file.received, fullDateFormatter);
   const renderFields = (fields) => `<dl class="registry-file-details">${fields
     .filter(([, value]) => value)
@@ -428,7 +441,7 @@ function showRegistryFile(file, region, name, period, row) {
     ['Тема письма', file.subject],
     ['Источник файла', file.source], ['Исходный путь', file.relative_name], ['Формат', file.file_format],
     ['Размер', file.id ? fileSize(file.size) : ''],
-    ['Признаки классификации', file.evidence], ['Причина ошибки', file.issue],
+    ['Распознавание', file.ocr], ['Признаки классификации', file.evidence], ['Причина ошибки', file.issue],
   ];
   const details = renderFields(fields);
   if (typeof file.online_received === 'boolean') {
@@ -441,7 +454,7 @@ function showRegistryFile(file, region, name, period, row) {
       {form_code: file.form_code, received: data.received === 'yes'}),
     async (result) => {
       Object.assign(file, result);
-      renderRegistryRow(row, file);
+      if (refresh) await refresh(); else renderRegistryRow(row, file);
     });
     return;
   }
@@ -551,10 +564,9 @@ function formDialog(title, content, submit, afterSave) {
 }
 
 function yearField(saved, fallback) {
-  const selected = String(saved || fallback);
-  const years = new Set([selected, ...Array.from({ length: 11 }, (_, i) => String(Number(fallback) + 2 - i))]
-    .filter((year) => /^20[0-9]{2}$/.test(year)));
-  return `<label class="field">Отчётный год<select name="period">${[...years].sort((a, b) => Number(b) - Number(a))
+  const years = state.catalog.periods;
+  const selected = years.includes(String(saved)) ? String(saved) : String(fallback);
+  return `<label class="field">Отчётный год<select name="period">${years
     .map((year) => option(year, year, selected)).join('')}</select></label>`;
 }
 
@@ -876,6 +888,7 @@ async function updateMailStatus(show = false) {
 }
 
 function adminMenu(title = 'Администрирование', entries = [
+  ...(!scansPage && !completenessPage ? [['Импорт EML','admin-eml']] : []),
   ['Почта', 'admin-mail'], ['Хранилище и база данных', 'admin-storage'],
   ['Совместная работа', 'admin-network'], ['Пользователи', 'admin-users'],
   ['Резервное копирование', 'registry-backup'], ['Обновление', 'admin-update'], ['Технические ошибки', 'admin-diagnostics'],
@@ -1110,6 +1123,7 @@ function changePassword() {
 }
 
 const actions = {
+  'admin-eml': () => { dialog.close(); pick(true); },
   'admin-mail': () => adminMenu('Почта', [['Подключить или сменить почту', 'admin-mail-connect'], ['Папка почты и отчётный год', 'admin-mail-settings']]),
   'admin-mail-connect': mailConnection,
   'admin-mail-settings': () => settings(false, 'mail'),
@@ -1203,19 +1217,10 @@ const actions = {
   back: () => { workspace.classList.remove('show-letter'); queue.querySelector('[aria-current=true]')?.focus(); },
   'queue-view': (view) => {
     if (workspace.dataset.view === view) return;
-    workspace.dataset.view = view;
-    state.fileView = null;
-    workspace.classList.remove('show-letter');
-    for (const control of document.querySelectorAll('[data-action="queue-view"]')) {
-      control.setAttribute('aria-pressed', control.dataset.id === view);
-    }
-    renderQueue();
-    if (state.letter) renderLetter(true);
+    appearance.change({mail:view});
   },
   'file-view': (view) => {
-    if (!state.letter || (state.fileView || workspace.dataset.view) === view) return;
-    state.fileView = view;
-    renderLetter(true);
+    appearance.change({files:view});
     letterPanel.querySelector('[data-action="file-view"][aria-pressed="true"]').focus();
   },
   unassigned: () => {
@@ -1228,7 +1233,7 @@ const actions = {
     }
     return showFirstVisibleLetter();
   },
-  filter: (id) => { $('#status').value = id; renderQueue(); $(`.metric[data-id="${id}"]`)?.focus(); },
+  filter: (id) => { state.verifyYear=''; $('#status').value = id; renderQueue(); $(`.metric[data-id="${id}"]`)?.focus(); },
   close: () => dialog.close(),
   import: () => pick(true),
   upload: (id) => pick(false, id),
@@ -1262,6 +1267,10 @@ const actions = {
       (data) => mutate('link', { ...data, id: Number(id), operation: 'unavailable' }, 'Причина сохранена'));
   },
   complete: completeLetter,
+  'farm-assign': id => {
+    const letterId=state.letter.id;
+    return farmAssign(id, () => openLetter(letterId,false,true));
+  },
   'file-edit': (id) => {
     const file = state.letter.files.find((row) => row.id === id);
     const reportForms = state.catalog.report_forms || [];
@@ -1276,6 +1285,13 @@ const actions = {
       (data) => mutate('file', { ...data, id, operation: 'edit', previous: [file.kind, file.direction, file.qualifier] }, 'Классификация сохранена'));
   },
   'file-accept': (id) => mutate('file', { id, operation: 'accept' }, 'Документ принят'),
+  'ocr-retry': async id => {
+    const letterId=state.letter.id;
+    await request('/api/files/'+encodeURIComponent(id)+'/retry-ocr',{});
+    if (state.target===letterId) await openLetter(letterId,false,true);
+    await loadInbox();
+    notice('Файл поставлен в очередь на распознавание');
+  },
   'file-retry': (id) => mutate('file', { id, operation: 'retry' }),
 
 };
@@ -1324,15 +1340,8 @@ letterSplitter.addEventListener('keydown', (event) => {
 });
 
 $('#search').addEventListener('input', renderQueue);
-$('#status').addEventListener('change', renderQueue);
+$('#status').addEventListener('change', () => {state.verifyYear='';renderQueue();});
 $('#region-filter').addEventListener('change', renderQueue);
-$('#completeness-year').addEventListener('change', renderCompleteness);
-$('#completeness-search').addEventListener('input', filterCompletenessRegions);
-$('#completeness-search').addEventListener('change', openMatchedCompletenessRegion);
-$('#completeness-search').addEventListener('keydown', (event) => {
-  if (event.key === 'Enter') openMatchedCompletenessRegion();
-});
-$('#import').addEventListener('click', () => pick(true));
 $('#settings').addEventListener('click', () => adminMenu());
 $('#update-channel').addEventListener('change', (event) => updateCommand('channel', { channel: event.target.value }));
 $('#account-password').addEventListener('click', changePassword);
@@ -1514,6 +1523,23 @@ async function start() {
   $('#account-name').textContent = session.user;
   state.user = session.user;
   $('#account-name').title = session.user;
+  let previousMail;
+  window.addEventListener('bonit-layout', () => {
+    const currentMail = appearance.value.mail + ':' + appearance.value.files;
+    if (previousMail === currentMail) return;
+    previousMail = currentMail;
+    const view = appearance.value.mail === 'list' ? 'list' : 'table';
+    state.fileView = appearance.value.files || (appearance.value.mail==='list'?'table':'list');
+    workspace.dataset.view = view;
+    for (const control of document.querySelectorAll('[data-action="queue-view"]')) {
+      control.setAttribute('aria-pressed', control.dataset.id === view);
+    }
+    if (state.workspaceReady && !scansPage && !completenessPage) {
+      renderQueue();
+      if (state.letter) renderLetter(true);
+    }
+  });
+  appearance.init(session.user);
   $('#account-actions').hidden = false;
   $('#inbox-page').hidden = completenessPage || scansPage;
   $('#scans-page').hidden = !scansPage;
@@ -1527,7 +1553,10 @@ async function start() {
   $('#account-name').title = session.full_name
     ? `${role} · ${session.full_name} (${session.user})` : `${role} · ${session.user}`;
   $('#mail-indicator').disabled = !state.catalog.admin;
-  for (const selector of ['#settings', '#import']) $(selector).hidden = !state.catalog.admin;
+  $('#settings').hidden = !state.catalog.admin;
+  $('#sections').hidden = false;
+  $('#initials').textContent = (session.full_name || session.user).trim().split(/\s+/).slice(0,2).map(s=>s[0]).join('').toUpperCase();
+  $('#profile-menu summary').title = $('#account-name').title;
   $('#check').hidden = false;
   renderUpdate();
   const reopenUpdate = sessionStorage.getItem('bonit-reopen-update');
@@ -1542,14 +1571,25 @@ async function start() {
   } else if (completenessPage) {
     document.title = 'Наполняемость — Приём отчётности';
     const { periods } = await request('/api/completeness');
-    const currentPeriod = periods[0];
+    const requestedYear = new URLSearchParams(location.search).get('year');
+    const currentPeriod = periods.includes(requestedYear) ? requestedYear : periods[0];
     $('#completeness-year').innerHTML = periods.map((period) => option(period, period, currentPeriod)).join('');
-    renderCompleteness();
+    await setupCoverage();
   } else {
     renderInboxRegions();
+    const params=new URLSearchParams(location.search);
+    if (params.get('filter')==='verify') {
+      state.verifyYear=params.get('year');
+      $('#status').value='verify';
+      renderQueue();
+    }
     const linkedLetter = new URLSearchParams(location.search).get('letter') || '';
     if (/^[a-f0-9]{32}$/.test(linkedLetter)) {
       await openLetter(linkedLetter, true).catch((error) => notice(error.message, true));
+      const classify = new URLSearchParams(location.search).get('classify');
+      if (state.letter?.id === linkedLetter && state.letter.files.some(f=>f.id===classify && f.document && !f.kind)) {
+        actions['file-edit'](classify);
+      }
     } else {
       await showFirstVisibleLetter();
     }
@@ -1558,3 +1598,15 @@ async function start() {
   await pollWorkspace();
 }
 start().catch((error) => { letterPanel.setAttribute('aria-busy', 'false'); notice(error.message, true); });
+
+for (const menu of document.querySelectorAll('#profile-menu, .exports')) {
+  document.addEventListener('click', event => {
+    if (!menu.contains(event.target) || event.target.closest('button,a')) menu.open=false;
+  });
+  document.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && menu.open) {
+      menu.open=false;
+      menu.querySelector('summary').focus();
+    }
+  });
+}

@@ -62,7 +62,7 @@ def run_worker(path):
                           creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     if proc.returncode:
         raise ValueError(ERRORS.get(proc.returncode, 'Не удалось выполнить ScanFDB.'))
-    if len(proc.stdout) > 1024 * 1024:
+    if len(proc.stdout) > 12 * 1024 * 1024:
         raise ValueError('Слишком большой ответ ScanFDB')
     return json.loads(proc.stdout)
 
@@ -82,6 +82,7 @@ def scan_one(server):
             return False
         reg.db.execute("UPDATE database_scans SET status='running' WHERE id=?", (job['attempt'],))
         storage = reg.storage
+    directory = []
     status, issue, result = 'error', '', {}
     try:
         if not os.getenv('BONIT_FB_USER') or not os.getenv('BONIT_FB_PASSWORD'):
@@ -105,6 +106,8 @@ def scan_one(server):
                 raise ValueError('Контрольная сумма файла изменилась')
             data = run_worker(copy)
             missing = validate(data, job['kind'])
+            from .breeding import observations
+            directory = observations(data.pop('shoz', None))
             result = data
             status = 'partial' if missing else 'ok'
             if missing:
@@ -116,6 +119,9 @@ def scan_one(server):
     except (OSError, RuntimeError):
         issue = 'Проверьте доступность хранилища, временной папки и ScanFDB.'
     with server.lock, server.register() as reg, reg.db:
+        if directory:
+            reg.db.executemany("INSERT OR IGNORE INTO shoz_scan_evidence VALUES(?,?,?,?,?)",
+                               ((*row, job['attempt']) for row in directory))
         reg.db.execute("""UPDATE database_scans SET status=?,issue=?,result=?,finished=CURRENT_TIMESTAMP
             WHERE id=? AND status='running'""", (status, issue, json.dumps(result), job['attempt']))
         reg.db.execute('UPDATE emails SET revision=revision+1 WHERE id=?', (job['email_id'],))

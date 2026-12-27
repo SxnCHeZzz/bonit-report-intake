@@ -65,5 +65,6 @@ accounts*.json
 /Bonit.spec
 /Приём отчётности.app/
 !/tests/test_scanner.py
+!/tests/test_ocr.py
 /scanner/bin/
 /scanner/obj/

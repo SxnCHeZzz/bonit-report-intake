@@ -39,7 +39,7 @@ jobs:
             -Work "$env:RUNNER_TEMP\bonit-runtime" -Native "$env:RUNNER_TEMP\bonit-native" `
             -Licenses "$env:RUNNER_TEMP\bonit-licenses"
       - name: Install Python build and application dependencies
-        run: python -m pip install --only-binary=cryptography PyInstaller==6.22.3 pypdf==7.2.0 xlrd==2.0.2 cryptography==51.0.1 packaging==26.4
+        run: python -m pip install --only-binary=cryptography PyInstaller==6.22.3 pypdf==7.2.0 xlrd==2.0.2 pypdfium2==5.13.0 Pillow==13.0.0 cryptography==51.0.1 packaging==26.4
       - name: Prepare the update verification key
         shell: pwsh
         env:
@@ -57,6 +57,8 @@ jobs:
         shell: pwsh
         run: |
           $env:BONIT_LIBARCHIVE = "$env:RUNNER_TEMP\bonit-native\archive.dll"
+          $env:PATH = "$env:RUNNER_TEMP\bonit-native;$env:PATH"
+          python -c "from bonit.ocr import engine; assert engine(), 'Russian OCR not available'"
           python -m unittest discover -s tests -v
       - name: Bundle the application and its dependencies
         shell: pwsh
@@ -78,6 +80,7 @@ jobs:
           python -m PyInstaller --noconfirm --clean --onedir --windowed --name Bonit --icon bonit/web_static/bonit.ico `
             --version-file $versionFile --paths . --copy-metadata pypdf --copy-metadata xlrd `
             --copy-metadata cryptography --copy-metadata packaging --hidden-import packaging.version `
+            --collect-all pypdfium2_raw --copy-metadata pypdfium2 --copy-metadata Pillow --add-data 'bonit/tessdata:bonit/tessdata' `
             --add-data 'bonit/schema.sql:bonit' --add-data 'bonit/register_views.sql:bonit' --add-data 'bonit/web_static:bonit/web_static' `
             --add-data "${scanner}:bonit/scanner" --add-data "${native}:bonit/native" --add-data "${licenses}:licenses" @updateData `
             packaging/windows/start.py
@@ -167,6 +170,7 @@ jobs:
             cryptography = '51.0.1'
             packaging = '26.4'
             ed25519 = $true
+            russian_ocr = $true
           }
           foreach ($name in $expected.Keys) {
             if ($report.$name -ne $expected[$name]) {
@@ -252,7 +256,7 @@ jobs:
             if ($health.app -ne 'bonit-report-intake' -or $health.version -ne $version) {
               throw 'The expected installed application version did not start'
             }
-            foreach ($path in @('/', '/app.css', '/app.js', '/scans', '/scans.js', '/scan_sheet.js', '/favicon.ico')) {
+            foreach ($path in @('/', '/app.css', '/app.js', '/scans', '/scans.js', '/scan_sheet.js', '/farms.js', '/coverage.js', '/favicon.ico')) {
               $response = Invoke-WebRequest "http://127.0.0.1:18765$path" -TimeoutSec 5
               if (-not $response.Content) { throw "Missing web content at $path" }
             }
@@ -286,6 +290,7 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $fixtures = @{
+            'v0.3.0' = '2ff80f980296e089c9c862a3fd8ed75e735af884999ee9c36a93d7363bd2e88d'
             'v0.2.6' = '5314c822a03a1be1d057ab563939a75ffcc6ca76f62f48a178a9c292905d6b54'
             'v0.2.8' = '2ddf7cd3ece3b550c34edefb2fedcf0beebbf71829cfb54499bdbb160bdd7ad6'
             'v0.2.7' = '8c604deae727b3dd5a8232a748e9cf70ad0e0d42512bf560306f3f3bba6a2d30'
@@ -304,7 +309,7 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           $python = Join-Path $env:pythonLocation 'python.exe'
           $version = & $python -c "from bonit import __version__; print(__version__)"
-          foreach ($tag in @('v0.2.6', 'v0.2.7', 'v0.2.8')) {
+          foreach ($tag in @('v0.2.6', 'v0.2.7', 'v0.2.8', 'v0.3.0')) {
             $directory = Join-Path $env:RUNNER_TEMP "bonit-upgrade-$tag"
             ./packaging/windows/verify_upgrade.ps1 -Tag $tag -Version $version -Previous "$directory\Bonit-Setup-x64.exe" `
               -Installer 'dist/installer/Bonit-Setup-x64.exe' -Python $python -Work "$directory\isolated"

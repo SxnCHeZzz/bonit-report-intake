@@ -1,4 +1,4 @@
-"""Classify an attachment from its headers. Worksheets are only evidence."""
+"""Classify headers and inspect inventory columns for farm ownership."""
 
 import csv
 import io
@@ -89,6 +89,49 @@ class FileType:
     sheets: tuple[tuple[str, str], ...] = ()
 
 
+class OwnerColumn:
+    """Read the owner and region together, retaining no animal-level data."""
+
+    names = {'хозяйство', 'название хозяйства', 'наименование хозяйства',
+             'название организации', 'наименование организации'}
+    regions = {'область', 'регион', 'субъект рф'}
+
+    def __init__(self, hints, title):
+        self.hints = hints
+        self.title = title
+        self.columns = None
+
+    def observe(self, values):
+        hints = self.hints
+        if hints is None or hints.get('multiple'):
+            return
+        if self.columns is None:
+            labels = {i: clean(v) for i, v in values.items()}
+            owners = [i for i, name in labels.items() if name in self.names]
+            regions = [i for i, name in labels.items() if name in self.regions]
+            if owners and regions:
+                if len(owners) != 1 or len(regions) != 1:
+                    hints['multiple'] = True
+                    return
+                self.columns = (owners[0], regions[0])
+            return
+        name, region = (clean(values.get(i, '')) for i in self.columns)
+        if name in self.names or name in ('итого', 'всего') or not re.search('[а-яa-z]', name):
+            return
+        if len(name) > 512 or len(region) > 128:
+            hints['multiple'] = True
+            return
+        owner = hints.setdefault('table', dict(name=name, region=region, rows=0, sheets=[]))
+        if owner['name'] != name or (region and owner['region'] and owner['region'] != region):
+            hints['multiple'] = True
+            return
+        if region:
+            owner['region'] = region
+        if self.title not in owner['sheets']:
+            owner['sheets'].append(self.title)
+        owner['rows'] += 1
+
+
 class Spreadsheet:
     def __init__(self, path):
         self.path = path
@@ -106,7 +149,7 @@ class Spreadsheet:
         self.remaining -= len(content)
         return ET.fromstring(content)
 
-    def sheets(self):
+    def sheets(self, *, row_limit=40, numbered=False, owner=None):
         tag = lambda name: f'{{{SHEET_NS}}}{name}'
         with ZipFile(self.path) as package:
             if len(package.namelist()) > 8192:
@@ -131,9 +174,14 @@ class Spreadsheet:
                 if not member.startswith('xl/') or not member.endswith('.xml'):
                     raise ValueError('Некорректный путь к листу Excel')
                 xml = self.xml(package, member)
+                if sheet.get('state', 'visible') != 'visible':
+                    continue
+                title = sheet.get('name', str(part))
+                observer = OwnerColumn(owner, title)
                 rows = []
                 for row in xml.findall(f'{tag("sheetData")}/{tag("row")}'):
-                    if int(row.get('r', '0')) > 40 or len(rows) >= 40:
+                    header = int(row.get('r', '0')) <= row_limit and len(rows) < row_limit
+                    if not header and (not observer.columns or observer.hints.get('multiple')):
                         break
                     values = {}
                     for cell in row:
@@ -145,15 +193,15 @@ class Spreadsheet:
                         col = 0
                         for letter in match[1]:
                             col = col * 26 + ord(letter) - 64
-                        if col > 256:
+                        if col > 256 or (not header and col - 1 not in observer.columns):
                             continue
                         kind = cell.get('t', '')
-                        if cell.find(tag('f')) is not None:
+                        if cell.find(tag('f')) is not None or kind == 'e':
+                            if observer.columns and col - 1 in observer.columns:
+                                owner['incomplete'] = True
                             continue
                         if kind == 'inlineStr':
                             value = ''.join(el.text or '' for el in cell.iter(tag('t')))
-                        elif kind == 'e':
-                            continue
                         else:
                             value = cell.findtext(tag('v'), '')
                             if kind == 's':
@@ -163,10 +211,13 @@ class Spreadsheet:
                                 value = strings[index]
                         if value.strip():
                             values[col - 1] = value
-                    if values:
-                        rows.append(values)
-                if sheet.get('state', 'visible') == 'visible':
-                    yield sheet.get('name', str(part)), rows
+                        if not header and len(values) == 2:
+                            break
+                    if owner is not None:
+                        observer.observe(values)
+                    if header and values:
+                        rows.append((int(row.get('r', '0')), values) if numbered else values)
+                yield title, rows
 
 
 def type_signatures(text):
@@ -211,12 +262,14 @@ def sheet_labels(title, rows, codes):
     return labels
 
 
-def xls_rows(path):
+def xls_rows(path, hints=None):
     if path.stat().st_size > CAP:
         raise ValueError('Превышен лимит анализа XLS')
     try:
         import xlrd
     except ImportError:
+        if hints is not None:
+            hints['incomplete'] = True
         return
     try:
         workbook = xlrd.open_workbook(str(path), on_demand=True)
@@ -226,24 +279,65 @@ def xls_rows(path):
             for index in range(workbook.nsheets):
                 sheet = workbook.sheet_by_index(index)
                 if sheet.visibility == 0:
-                    yield sheet.name, [[clean(value) for value in sheet.row_values(row, end_colx=64)]
-                                       for row in range(min(24, sheet.nrows))]
+                    rows = [[clean(value) for value in sheet.row_values(row, end_colx=64)]
+                            for row in range(min(24, sheet.nrows))]
+                    if hints is not None:
+                        observer = OwnerColumn(hints, sheet.name)
+                        for row in rows:
+                            observer.observe(dict(enumerate(row)))
+                        if observer.columns:
+                            for i in range(len(rows), sheet.nrows):
+                                if hints.get('multiple'):
+                                    break
+                                observer.observe({j: sheet.cell_value(i, j) for j in observer.columns})
+                    yield sheet.name, rows
                 workbook.unload_sheet(index)
         finally:
             workbook.release_resources()
-    except xlrd.biffh.XLRDError as error:
+    except (xlrd.biffh.XLRDError, AssertionError) as error:
         raise ValueError('Не удалось прочитать заголовки XLS') from error
 
 
-def workbook_types(path, extension, documents, labels):
-    rows_by_sheet = (xls_rows(path) if extension == '.xls' else
+def owner_fields(rows, hints):
+    """Keep only labelled owner identifiers, never the whole header."""
+    if hints is None or hints.get('multiple'):
+        return
+    for row in rows[:24]:
+        values = [v for v in row if v]
+        if not values:
+            continue
+        text = ' '.join(values)[:512]
+        match = re.fullmatch(r'(?:наименование )?хозяйств[ао](?:\s*[:–—-]\s*|\s+)(.+)', text)
+        pairs = []
+        labelled_pair = len(values) == 2 and values[1] not in OwnerColumn.regions
+        if match and (':' in values[0] or labelled_pair):
+            name = re.split(r'\s+(?:инн|кпп)\b', match[1], maxsplit=1)[0].strip(' ,')
+            if name:
+                pairs.append(('name', name))
+        if not (match or re.match(r'^(?:инн|кпп)\b', text)):
+            continue
+        for field, value in re.findall(r'\b(инн|кпп)\s*[:№-]?\s*(\d{9,12})\b', text):
+            pairs.append(('inn' if field == 'инн' else 'kpp', value))
+        for key, value in pairs:
+            if key in hints and hints[key] != [value]:
+                hints.clear()
+                hints['multiple'] = True
+                return
+            hints[key] = [value]
+
+
+def workbook_types(path, extension, documents, labels, hints=None):
+    rows_by_sheet = (xls_rows(path, hints) if extension == '.xls' else
                      ((title, [[clean(value) for value in row.values()] for row in grid[:24]])
-                      for title, grid in Spreadsheet(path).sheets()))
+                      for title, grid in Spreadsheet(path).sheets(owner=hints)))
     confirmed, disputed, sheets = set(), False, []
     for title, rows in rows_by_sheet:
+        if hints is not None and title and len(title)<=128:
+            hints.setdefault('worksheets', []).append(title)
         if any('опись приложений к бонитировке' in value for row in rows[:4] for value in row):
             continue
         documents.update(document_types(rows))
+        owner_fields(rows, hints)
         found = sheet_type(rows)
         if not found:
             continue
@@ -267,21 +361,39 @@ def workbook_appendices(path, extension):
         return ()
 
 
-def csv_types(path, documents, labels):
+def csv_types(path, documents, labels, hints=None):
     if path.stat().st_size > CAP:
         raise ValueError('Превышен лимит анализа CSV')
     with path.open('rb') as source:
-        raw = source.read(64 * 1024)
+        raw = source.read(CAP + 1)
+    if len(raw) > CAP:
+        raise ValueError('Превышен лимит анализа CSV')
     try:
         text = raw.decode('utf-8-sig', errors='strict')
     except UnicodeError:
         text = raw.decode('cp1251', errors='replace')
     for separator in (';', '\t', ','):
         try:
-            reader = csv.reader(io.StringIO(text), delimiter=separator)
+            reader = csv.reader(io.StringIO(text), delimiter=separator, strict=True)
             rows = [[clean(value) for value in row] for _, row in zip(range(24), reader)]
         except csv.Error:
+            if hints is not None and separator in text.partition('\n')[0]:
+                hints['incomplete'] = True
             continue
+        if any(len(row) > 1 for row in rows):
+            owner_fields(rows, hints)
+            if hints is not None:
+                observer = OwnerColumn(hints, '')
+                for row in rows:
+                    observer.observe(dict(enumerate(row)))
+                if observer.columns:
+                    try:
+                        for row in reader:
+                            if hints.get('multiple'):
+                                break
+                            observer.observe({i: row[i] for i in observer.columns if i < len(row)})
+                    except csv.Error:
+                        hints['incomplete'] = True
         if not any(len(row) >= 4 for row in rows):
             continue
         documents.update(document_types(rows))
@@ -291,31 +403,60 @@ def csv_types(path, documents, labels):
     return set()
 
 
-def pdf_types(path, documents, labels):
-    if path.stat().st_size > CAP:
-        return set()
+def pdf_signatures(text):
+    text = clean(text)
+    found = type_signatures(text)
+    # OCR may split «П рилож ение» into several words. Require an explicit
+    # form number, the direction and the matching title on that page.
+    compact = re.sub(r'\s+', '', text[:500])
+    for number, direction in re.findall(r'приложение№?([1-6][.,][12])\((мол|мяс)', compact):
+        code = 'КРС-' + number.replace(',', '.')
+        if (direction == 'мол') == code.endswith('.1') and SIGNATURES[code][0] in text:
+            found.add(code)
+    return found
+
+
+def pdf_types(path, documents, labels, hints=None):
     try:
         from pypdf import PdfReader
         from pypdf.errors import PyPdfError
     except ImportError:
         return set()
+    codes = set()
     try:
-        reader = PdfReader(path)
-        if reader.is_encrypted:
-            return set()
-        pages = [reader.pages[i].extract_text() or '' for i in range(min(3, len(reader.pages)))]
-        text = clean(' '.join(pages))
-        codes = type_signatures(text)
-        documents.update(document_types([[text]]))
-        if codes:
-            lines = [[clean(line)] for line in pages[0].splitlines() if line.strip()]
-            labels.update(sheet_labels('', lines, codes))
-        return codes
+        with path.open('rb') as stream:
+            reader = PdfReader(stream)
+            if reader.is_encrypted:
+                return set()
+            for page in reader.pages:
+                value = page.extract_text() or ''
+                if not value.strip():
+                    continue
+                lines = [[clean(line)] for line in value.splitlines() if line.strip()]
+                owner_fields(lines[:24], hints)
+                text = clean(value)
+                if hints is not None and 'информационное письмо' in text:
+                    hints['letter'] = True
+                # A signature must belong to one page, not unrelated parts
+                # of a combined PDF. Check its number on that same page.
+                found = pdf_signatures(value)
+                documents.update(document_types([[text]]))
+                if found:
+                    codes.update(found)
+                    labels.update(sheet_labels('', lines, found))
     except PyPdfError:
+        if hints is not None:
+            hints.clear()
+            hints['incomplete'] = True
         return set()
+    if hints is not None and (not hints.get('name') or hints.get('letter')):
+        # Letterheads often identify the sender, not the reporting farm.
+        hints.pop('inn', None)
+        hints.pop('kpp', None)
+    return codes
 
 
-def classify_content(path, name, relative_name, extension):
+def classify_content(path, name, relative_name, extension, *, owner=None):
     if extension not in EXTENSIONS:
         return None
     current, direction, _, qualifier, evidence = classify(name, relative_name)
@@ -336,13 +477,16 @@ def classify_content(path, name, relative_name, extension):
     sheets = ()
     try:
         if extension in EXCEL:
-            codes, local_conflict, sheets = workbook_types(path, extension, documents, labels)
+            codes, local_conflict, sheets = workbook_types(path, extension, documents, labels, owner)
         elif extension == '.csv':
-            codes = csv_types(path, documents, labels)
+            codes = csv_types(path, documents, labels, owner)
             local_conflict = len(codes) > 1
         else:
-            codes = pdf_types(path, documents, labels)
+            codes = pdf_types(path, documents, labels, owner)
     except CONTENT_ERRORS:
+        if owner is not None:
+            owner.clear()
+            owner['incomplete'] = True
         if hints or package_hint:
             return FileType(direction=direction, evidence=f'{evidence}; Не удалось завершить анализ содержимого файла')
         return named_result if conflict_form or conflict_kind or conflict_direction else None

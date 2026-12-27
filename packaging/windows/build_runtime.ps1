@@ -49,7 +49,7 @@ Set-Content -LiteralPath $portfile -Value $recipe -Encoding utf8NoBOM -NoNewline
 $vcpkgInstall = Join-Path $Work 'installed'
 $triplet = 'x64-windows-release'
 $base = Join-Path $vcpkgInstall $triplet
-$ports = @('openssl', 'zlib', 'bzip2', 'lz4', 'liblzma', 'zstd') | ForEach-Object { "${_}:$triplet" }
+$ports = @('openssl', 'zlib', 'bzip2', 'lz4', 'liblzma', 'zstd', 'tesseract[core]') | ForEach-Object { "${_}:$triplet" }
 & "$Vcpkg\bootstrap-vcpkg.bat" -disableMetrics
 & "$Vcpkg\vcpkg.exe" install @ports --host-triplet x64-windows `
   "--overlay-ports=$overlay" "--overlay-triplets=$PSScriptRoot" "--x-install-root=$vcpkgInstall"
@@ -61,6 +61,8 @@ $linkedOpenSSL = python -c 'import hashlib, ssl; hashlib.sha256(b"Bonit"); print
 if ($linkedOpenSSL -notmatch '^OpenSSL 3\.5\.10\s') { throw "CPython loaded an unexpected OpenSSL: $linkedOpenSSL" }
 Get-ChildItem "$base\bin\*.dll" | Where-Object { $_.Name -notmatch '^lib(crypto|ssl)-' } |
   Copy-Item -Destination $Native
+Copy-Item "$base\tools\tesseract\tesseract.exe" $Native
+& "$Native\tesseract.exe" --version
 Get-ChildItem "$base\share" -Directory | ForEach-Object {
   $copyright = Join-Path $_.FullName 'copyright'
   if (Test-Path $copyright) { Copy-Item $copyright "$Licenses\$($_.Name).txt" }
