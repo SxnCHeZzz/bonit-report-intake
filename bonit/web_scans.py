@@ -229,9 +229,12 @@ def listing(reg, *, include_register=False, register_period=None):
             records = [dict(record) for entry in entries if entry and (record := reg.db.execute(
                 'SELECT * FROM breeding_entries WHERE id=? AND region=?', (entry, f['region'])).fetchone())]
             name = manual['outside'] or ', '.join(dict.fromkeys(r['name'] for r in records))
-            f['breeding'] = dict(label=('Вне перечня · ' if manual['outside'] else 'Привязано вручную · ')+name
-                                 if name else 'Перепроверьте привязку файла', manual=True,
-                                 confirmed=records[0]['id'] if records else None, candidates=records)
+            stale = len(entries) - len(records)
+            label = ('Вне перечня · ' if manual['outside'] else 'Привязано вручную · ')+name
+            if stale or not name:
+                label = 'Перепроверьте привязку файла' + (' · '+name if name else '')
+            f['breeding'] = dict(label=label, manual=True, review=bool(stale),
+                                 confirmed=records[0]['id'] if records and not stale else None, candidates=records)
         elif f['scan'].get('type') == 'SELEX' and book:
             f['breeding'] = breeding.resolve(reg.db, f, version, archived=version!=book['id'])
         if 'breeding' in f and book and version!=book['id']:

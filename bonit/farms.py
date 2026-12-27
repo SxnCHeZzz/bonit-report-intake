@@ -541,7 +541,7 @@ def report(reg, period):
             if doc['retry_ocr'] and not stale and not needs_review:
                 unresolved.append(dict(doc, reason=f['failure']))
             if stale or needs_review:
-                reason = (f'После обновления племрегистра проверьте связей: {stale}' if stale else
+                reason = (f'Проверьте привязки после обновления племрегистра · {stale}' if stale else
                           next((i['issue'] for g in linked.values() for i in g['files'][-1:] if i['issue']),
                                'Проверьте формы'))
                 unresolved.append(dict(doc, reason=reason, stale=stale))

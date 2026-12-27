@@ -158,21 +158,30 @@ def detail(register, ident, *, include_audit=False):
            WHERE f.email_id=? AND o.version=?""", (ident,ocr.VERSION))}
     failures = {r['file_id']:dict(r) for r in register.db.execute("""SELECT t.* FROM ocr_retries t
         JOIN files f ON f.id=t.file_id WHERE f.email_id=?""", (ident,))}
-    assigned, entries = {}, {}
+    assigned, entries, stale = {}, {}, {}
+    version = farms.plan(register.db, mail['period'])['version']
     for record in register.db.execute("""WITH assignments AS (
             SELECT file_id,entry,outside FROM farm_documents WHERE region=? AND period=?
             UNION ALL
             SELECT a.file_id,a.entry,'' FROM farm_document_entries a
             JOIN farm_documents d ON d.file_id=a.file_id WHERE d.region=? AND d.period=?
-        ) SELECT a.file_id,a.entry,coalesce(c.name,b.name,a.outside) AS name
+        ) SELECT a.file_id,a.entry,a.outside
         FROM assignments a JOIN files f ON f.id=a.file_id
-        LEFT JOIN breeding_entries b ON b.id=a.entry LEFT JOIN farm_cards c ON c.entry=a.entry
-        WHERE f.email_id=? ORDER BY name""", (mail['region'],mail['period'],mail['region'],mail['period'],ident)):
-        if record['name']:
-            fid = record['file_id']
-            assigned.setdefault(fid, []).append(record['name'])
-            if record['entry']:
-                entries.setdefault(fid, []).append(record['entry'])
+        WHERE f.email_id=?""", (mail['region'],mail['period'],mail['region'],mail['period'],ident)):
+        fid = record['file_id']
+        if record['outside']:
+            assigned.setdefault(fid, []).append(record['outside'])
+        if not record['entry']:
+            continue
+        entry = farms.translated(register.db, record['entry'], version)
+        current = register.db.execute("""SELECT coalesce(c.name,b.name) FROM breeding_entries b
+            LEFT JOIN farm_cards c ON c.entry=b.id WHERE b.id=? AND b.region=?""",
+            (entry, mail['region'])).fetchone()
+        if not current:
+            stale[fid] = stale.get(fid, 0) + 1
+            continue
+        assigned.setdefault(fid, []).append(current[0])
+        entries.setdefault(fid, []).append(entry)
     manual_pages = farms.letter_pages(register, mail, entries, scans) if entries else {}
     result['files'] = []
     for row in files:
@@ -189,8 +198,10 @@ def detail(register, ident, *, include_audit=False):
                 item['ocr'] = 'Больше 24 МБ. Проверьте вручную'
             else:
                 item['ocr'] = 'Ожидает распознавания' if ocr.engine() else 'Распознавание недоступно'
+        if row['id'] in stale:
+            item['stale_farms'] = stale[row['id']]
         if row['id'] in assigned:
-            item['assigned_names'] = list(dict.fromkeys(assigned[row['id']]))
+            item['assigned_names'] = sorted(set(assigned[row['id']]))
             item['assigned_farm'] = ', '.join(item['assigned_names'])
             if row['file_format']=='.pdf' and row['id'] in manual_pages:
                 item['farm_pages'] = manual_pages[row['id']]

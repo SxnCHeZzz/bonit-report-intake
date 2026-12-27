@@ -97,7 +97,7 @@ async function startScans() {
   function breedingCard(f) {
     const m = f.breeding;
     if (!m) return '';
-    if(m.manual) return `<section class="farm-match"><div class="farm-heading"><h3>Племрегистр</h3>${pill(m.label,'cloud')}</div></section>`;
+    if(m.manual) return `<section class="farm-match"><div class="farm-heading"><h3>Племрегистр</h3>${pill(m.label,m.review?'review':'cloud')}</div></section>`;
     const records = m.candidates || [];
     const heading = `<div class="farm-heading"><h3>Племрегистр</h3>
       ${pill(m.label, m.confirmed ? 'done' : m.suggested ? 'cloud' : 'review')}
@@ -334,7 +334,7 @@ async function startScans() {
       draw();
       const result=await report.load();
       if(revision!==generation || !result) return;
-      const codes = [...new Set(result.groups.map(g=>g.region))];
+      const codes = [...new Set([...result.groups, ...result.unresolved].map(row=>row.region))];
       const region=$('#book-region'), old=region.value;
       codes.sort((a,b)=>regionName(a).localeCompare(regionName(b),'ru'));
       region.innerHTML=option('*','Все регионы',old)+codes.map(code=>option(code,regionName(code),old)).join('');

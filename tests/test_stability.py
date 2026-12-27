@@ -686,6 +686,11 @@ class AnnualFarmTests(unittest.TestCase):
         version = self.br.import_book(self.reg,'next',[first])['version']
         self.farms.change(self.reg,dict(self.rules,version=version,revision=1))
         self.assertEqual(self.year()['unresolved'][0]['review_group'],'stale')
+        self.reg.db.executescript(SCHEMA)
+        letter = detail(self.reg, file['email_id'])
+        attachment, = [f for f in letter['files'] if f['id'] == file['id']]
+        self.assertEqual(attachment['assigned_names'], [first[5]])
+        self.assertEqual(attachment['stale_farms'], 1)
         ctx = self.farms.file_context(self.reg,file['id'])
         with self.assertRaisesRegex(ValueError,'Подтвердите'):
             self.farms.change(self.reg,dict(ctx,action='assign',entries=ctx['linked_entries']))

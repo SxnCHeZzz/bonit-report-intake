@@ -262,6 +262,7 @@ function fileRow(file, attention = false) {
   return `<div class="file-row${attention ? ' needs-attention' : ''}">
     <div class="object"><div class="object-copy">
       <strong>${esc(file.name)}</strong><small>${esc(metadata.filter(Boolean).join(' · '))}</small>
+      ${file.stale_farms ? `<small class="file-issue">Проверьте привязки после обновления племрегистра · ${file.stale_farms}</small>` : ''}
       ${file.owner_pages?.length?farmPageLinks(file):''}
       ${(file.farm_pages||[]).map(f=>farmPageLinks({...file,owner_pages:f.pages,farm_sections:f.sections},'',false,f.name)).join('')}
       ${error ? `<small class="file-issue">${esc(error.reason)} · Попыток ${error.attempts} · ${esc(retry)}</small>` : ''}
