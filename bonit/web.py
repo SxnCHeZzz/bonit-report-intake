@@ -47,6 +47,8 @@ ASSETS = {'/farms.js': ('farms.js', 'text/javascript'), '/coverage.js': ('covera
           '/scan_sheet.js': ('scan_sheet.js', 'text/javascript'),
           '/': ('index.html', 'text/html'), '/completeness': ('index.html', 'text/html'), '/app.css': ('app.css', 'text/css'),
           '/app.js': ('app.js', 'text/javascript'), '/theme.js': ('theme.js', 'text/javascript'),
+          '/workspace': ('workspace.html', 'text/html'), '/workspace.js': ('workspace.js', 'text/javascript'),
+          '/workspace.css': ('workspace.css', 'text/css'),
           '/favicon.ico': ('bonit.ico', 'image/vnd.microsoft.icon')}
 TEMPORARY_LIMIT = 2 * MAX_FILE
 UPLOAD_TEMPORARY = re.compile(r'bonit-upload-[a-z0-9_]{8}')
@@ -321,6 +323,7 @@ class Workspace(ThreadingHTTPServer):
             self.updates.start()
             with self.register() as reg, reg.db:
                 scanner.initialize(reg.db)
+                scanner.refresh_selex(reg)
             self.scan_worker = threading.Thread(target=scanner.loop, args=(self,), daemon=True)
             self.scan_worker.start()
             if binary := ocr.engine():
@@ -511,19 +514,20 @@ class Handler(BaseHTTPRequestHandler):
         origin = self.headers.get('Origin')
         return host in self.server.hosts and (origin is None or origin == f'{self.server.scheme}://{host}')
 
-    def reply(self, body, mime, status=200, *, disposition=None):
+    def reply(self, body, mime, status=200, *, disposition=None, frameable=False):
         with suppress(*CLIENT_ERRORS):
-            self.reply_headers(len(body), mime, status, disposition=disposition)
+            self.reply_headers(len(body), mime, status, disposition=disposition, frameable=frameable)
             self.wfile.write(body)
 
-    def reply_headers(self, length, mime, status=200, *, disposition=None):
+    def reply_headers(self, length, mime, status=200, *, disposition=None, frameable=False):
         self.send_response(status)
         self.send_header('Content-Type', mime)
         self.send_header('Content-Length', str(length))
         self.send_header('Cache-Control', 'no-store')
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('Referrer-Policy', 'no-referrer')
-        self.send_header('Content-Security-Policy', "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
+        ancestors = "'self'" if frameable else "'none'"
+        self.send_header('Content-Security-Policy', f"default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors {ancestors}")
         if cookie := getattr(self, 'session_cookie', None):
             self.send_header('Set-Cookie', cookie)
         if disposition:
@@ -657,7 +661,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path in ASSETS:
             name, mime = ASSETS[path]
-            self.reply((STATIC / name).read_bytes(), mime if path == '/favicon.ico' else mime + '; charset=utf-8')
+            self.reply((STATIC / name).read_bytes(), mime if path == '/favicon.ico' else mime + '; charset=utf-8',
+                       frameable=path in {'/', '/completeness', '/scans'} and
+                       self.headers.get('Sec-Fetch-Dest') == 'iframe')
             return
         if path == '/api/session':
             self.json({'user': self.operator.name if self.operator else None, 'version': __version__,
@@ -1250,6 +1256,8 @@ class Handler(BaseHTTPRequestHandler):
             if data.get('previous') != [letter['region'], letter['period']]:
                 raise ValueError('Регион или год уже изменили. Загрузите актуальную карточку письма.')
             register.update_email(ident, region, str(data.get('period', '')), web=True)
+            with register.db:
+                scanner.refresh_selex(register, email_id=ident)
         elif action == 'information':
             with register.db:
                 register.db.execute('''INSERT INTO web_letters VALUES (?,?,0) ON CONFLICT(email_id)

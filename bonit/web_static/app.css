@@ -720,16 +720,17 @@ dialog form { display: grid; gap: 11px; }
 .book-link .button { white-space:normal; }
 
 /* Annual farm coverage */
-.farms-toolbar, .farm-tabs, .farm-actions { display:flex; flex-wrap:wrap; gap:9px; align-items:center; }
+.farms-toolbar, .farm-report-actions, .farm-tabs, .farm-actions { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
 .farms-toolbar { margin:8px 0 12px; }
 .farms-toolbar :is(input,select) { min-width:0; max-width:100%; width:auto; color:var(--ink); background:var(--surface); padding:9px 12px; border:1px solid var(--line); border-radius:8px; }
 .farms-toolbar input { flex:1 1 235px; max-width:375px; }
 .farms-toolbar select { flex:0 1 220px; }
 .farm-version { margin-left:auto; color:var(--muted); font-size:13px; }
-.farm-tabs { gap:4px; margin:0 0 14px; }
-.farm-tabs button { font:inherit; font-size:14px; border:1px solid transparent; background:transparent; color:var(--muted); padding:7px 10px; cursor:pointer; border-radius:8px; }
+.farm-report-actions { margin-inline-start:auto; }
+.farm-tabs { gap:4px; margin:0 0 12px; }
+.farm-tabs button { font:inherit; font-size:14px; border:0; border-bottom:2px solid transparent; background:transparent; color:var(--muted); padding:8px 12px; cursor:pointer; }
 .farm-tabs button:hover, .farm-title:hover { background:var(--row-hover); }
-.farm-tabs button[aria-pressed=true] { border-color:var(--accent-line); background:var(--accent-chip); color:var(--accent-dark); font-weight:600; }
+.farm-tabs button[aria-pressed=true] { border-bottom-color:var(--accent); color:var(--ink); font-weight:600; }
 .farm-tabs b { margin-left:5px; font-variant-numeric:tabular-nums; }
 .farm-hint { padding:12px 16px; border-left:3px solid var(--accent); background:var(--selected); color:var(--ink); }
 .farm-actions { justify-content:space-between; margin-block:10px; font-size:14px; }
@@ -886,7 +887,8 @@ dialog form { display: grid; gap: 11px; }
 #farm-panel .farm-suggestions h4 {margin:0 0 4px;font-size:14px}
 #farm-panel .farm-suggestions article {overflow-wrap:anywhere}
 
-#scans-page .book-controls {gap:12px;margin:6px 0}
+#scans-page .book-controls {align-items:end;gap:12px;margin:12px 0}
+.book-field {display:grid;gap:4px;min-width:0;color:var(--muted);font-size:13px;font-weight:600}
 #scans-page .book-controls .scan-bar {margin:0}
 .book-controls select,#book-q {max-width:100%;min-width:0}
 #book-details {flex:1 1 540px;min-width:0}
@@ -909,7 +911,7 @@ dialog form { display: grid; gap: 11px; }
 }
 #scans-page #farm-list.farm-matrix :is(td,th):nth-child(2) {width:105px;min-width:105px}
 #scans-page #farm-list.farm-matrix :is(td,th):first-child {vertical-align:middle}
-#scans-page #farm-list .coverage-key {padding:8px 12px;gap:7px}
+#scans-page #farm-list .coverage-key {padding:8px 12px;gap:8px;border-bottom:1px solid var(--line-soft)}
 #scans-page #farm-list .coverage-key small {margin:0}
 #scans-page .farm-tabs {margin-bottom:9px}
 #scans-page .farm-progress {margin-bottom:6px}

@@ -57,8 +57,8 @@ async function startScans() {
     ${inputs.map((k,i)=>`<select id="scan-${k}" aria-label="${['Год','Регион','Категория','Результат'][i]}"></select>`).join('')}
     <span id="farm-filter"></span>${btn('Сбросить','reset')}</div></div>
     <div id="book-filters" hidden><div class="scan-bar book-controls">
-      <label class="scan-bar">Год <select id="book-year">${years.map(y=>option(y,y,bookYear)).join('')}</select></label>
-      <select id="book-region" aria-label="Регион хозяйства"><option value="*">Все регионы</option></select>
+      <label class="book-field">Отчётный год <select id="book-year">${years.map(y=>option(y,y,bookYear)).join('')}</select></label>
+      <label class="book-field">Регион <select id="book-region" aria-label="Регион хозяйства"><option value="*">Все регионы</option></select></label>
       <div id="book-details" class="scan-bar" hidden>
       <input type="search" id="book-q" aria-label="Поиск по племрегистру" placeholder="Хозяйство, ИНН, адрес или файл">
       <select id="book-docs" aria-label="Файлы за выбранный год">

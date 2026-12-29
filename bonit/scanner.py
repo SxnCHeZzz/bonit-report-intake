@@ -13,6 +13,7 @@ import tempfile
 BULLS = 'Картотека быков'
 DAIRY = 'Селэкс — молочный скот'
 BEEF = 'Селэкс — мясной скот'
+SELEX_EVIDENCE = 'ScanFDB · SHOZ и племрегистр'
 STATUS = {'queued': 'В очереди', 'running': 'Сканируется', 'ok': 'Проверено',
           'partial': 'Частичные показатели', 'error': 'Ошибка'}
 ERRORS = {3: 'Не настроена учётная запись Firebird на сервере Bonit.',
@@ -74,6 +75,83 @@ def initialize(db):
         AND NOT EXISTS (SELECT 1 FROM database_scans WHERE file_id=f.id AND sha256=f.sha256)""")
 
 
+def selex_direction(reg, file, version, archived):
+    from . import breeding, farm_match, farms
+
+    scan = file['scan']
+    if not version or not file['region_confirmed'] or not file['period']:
+        return ''
+    detected = breeding.region_code(scan.get('region') or '')
+    if detected and detected != file['region']:
+        return ''
+    if file['manual']:
+        entry = farms.translated(reg.db, file['entry'], version)
+        row = reg.db.execute('SELECT activity FROM breeding_entries WHERE id=? AND region=?',
+                             (entry, file['region'])).fetchone()
+        if not row or farms.extra_document_entries(reg.db, file['id']):
+            return ''
+        return farm_match.activity_direction(row['activity'])
+
+    match = breeding.resolve(reg.db, file, version, archived=archived)
+    preferred = match.get('confirmed') or match.get('suggested')
+    candidates = match.get('candidates', [])
+    if preferred:
+        row = next(r for r in candidates if r['id'] == preferred)
+        return farm_match.activity_direction(row['activity'])
+    if match.get('linked') or not candidates:
+        return ''
+    # Missing fields cannot distinguish two activities. A contradictory value rules a row out.
+    possible = [r for r in candidates if 'different' not in r['checks'].values()]
+    directions = {farm_match.activity_direction(r['activity']) for r in possible}
+    if len(directions) != 1:
+        return ''
+    if not any(r['checks']['kpp'] == 'match' or
+               (r['checks']['breed'] == r['checks']['district'] == 'match') for r in possible):
+        return ''
+    return directions.pop()
+
+
+def refresh_selex(reg, *, email_id=None, period=None, region=None):
+    """Recheck only pending classifications, using the latest scan and the year's book."""
+    db = reg.db
+    latest = db.execute('SELECT max(id) FROM breeding_imports').fetchone()[0]
+    pinned = dict(db.execute('SELECT period,version FROM farm_plans'))
+    rows = db.execute("""SELECT f.id,f.email_id,f.kind,f.direction,f.evidence,e.region,e.period,
+        e.region_confirmed,s.id AS attempt,s.result,d.revision AS manual,d.entry
+        FROM files f JOIN emails e ON e.id=f.email_id
+        JOIN database_scans s ON s.id=(SELECT max(id) FROM database_scans WHERE file_id=f.id)
+        LEFT JOIN farm_documents d ON d.file_id=f.id AND d.region=e.region AND d.period=e.period
+        WHERE f.file_format='.fdb' AND f.state='stored' AND f.review='pending'
+        AND f.evidence<>'Решение оператора' AND (f.kind='' OR f.evidence=?
+            OR (f.kind=? AND lower(f.name)='selex.fdb'))
+        AND s.status IN ('ok','partial') AND s.sha256=f.sha256
+        AND (? IS NULL OR e.id=?) AND (? IS NULL OR e.period=?) AND (? IS NULL OR e.region=?)""",
+        (SELEX_EVIDENCE, DAIRY, email_id, email_id, period, period, region, region))
+    for row in rows:
+        file = dict(row, scan=json.loads(row['result']))
+        if file['scan'].get('type') != 'SELEX':
+            continue
+        version = pinned.get(file['period'], latest)
+        direction = selex_direction(reg, file, version, version != latest)
+        kind = {'молочный': DAIRY, 'мясной': BEEF}.get(direction, '')
+        if not kind and file['evidence'] != SELEX_EVIDENCE:
+            continue
+        if kind == file['kind']:
+            continue
+        evidence = SELEX_EVIDENCE if kind else 'Нужна классификация оператором'
+        db.execute('UPDATE files SET kind=?,direction=?,evidence=? WHERE id=?',
+                   (kind, direction, evidence, file['id']))
+        missing = validate(file['scan'], kind)
+        db.execute('UPDATE database_scans SET status=?,issue=? WHERE id=?',
+                   ('partial' if missing else 'ok', 'Часть показателей недоступна' if missing else '',
+                    file['attempt']))
+        db.execute('UPDATE emails SET revision=revision+1 WHERE id=?', (file['email_id'],))
+        if reg.regional_storage and direction != file['direction']:
+            reg.queue_layout(file['email_id'])
+        reg.audit('Категория СЕЛЭКС по племрегистру', file['id'],
+                  {'было': file['kind'], 'стало': kind, 'версия': version, 'проверка': file['attempt']})
+
+
 def scan_one(server):
     with server.lock, server.register() as reg, reg.db:
         job = reg.db.execute("""SELECT f.*, s.id AS attempt FROM database_scans s JOIN files f ON f.id=s.file_id
@@ -128,6 +206,8 @@ def scan_one(server):
         if status in ('ok', 'partial') and result['type'] == 'BULLS':
             reg.db.execute("""UPDATE files SET kind=?, evidence='ScanFDB · G_CONSTB'
                 WHERE id=? AND kind='' AND review='pending'""", (BULLS, job['id']))
+        if status in ('ok', 'partial') and result['type'] == 'SELEX':
+            refresh_selex(reg, email_id=job['email_id'])
     return True
 
 

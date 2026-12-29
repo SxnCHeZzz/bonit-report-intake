@@ -10,7 +10,7 @@ from .rules import KINDS, form_direction
 from .web_completeness import APPENDICES, FILE_FORMS, ONLINE_FORMS, REPORTS, file_parts
 from .model import SOURCE_FOLDERS, attachment_label, validate_report_year
 from .regions import REGIONS, normalized
-from .scanner import BEEF, DAIRY
+from .scanner import BEEF, DAIRY, refresh_selex
 
 MATERIALS = tuple(dict.fromkeys([*(k for k in KINDS if k not in farm_match.SKIP | farm_match.REGIONAL),
                                 *FILE_FORMS, *ONLINE_FORMS, 'КРС-3', 'КРС-5', 'КРС-6']))
@@ -86,6 +86,7 @@ def save_plan(reg, period, data):
         ON CONFLICT(period) DO UPDATE SET version=excluded.version, rules=excluded.rules,
         revision=farm_plans.revision+1""", (period, version, json.dumps(rules, ensure_ascii=False)))
     reg.audit('Изменены требования за год', period, dict(previous=current, version=version, rules=rules))
+    refresh_selex(reg, period=period)
 
 
 def text_field(data, key, limit=500):
@@ -266,6 +267,9 @@ def assign(reg, data):
                            ((ident, entry) for entry in entries[1:]))
         farm_parts.save(reg.db, ident, links)
     reg.audit('Хозяйство документа', ident, dict(previous=current, entries=entries, outside=outside, parts=links))
+    file = reg.file(ident)
+    if file['file_format'] == '.fdb':
+        refresh_selex(reg, email_id=file['email_id'])
 
 
 def change(reg, data):
@@ -555,6 +559,8 @@ def report(reg, period):
             suggest_files(f, doc, scan_info, lookup, by_id, suggestions)
             marked = set()
             for candidate in match.get('candidates',[]):
+                if match.get('suggested') and candidate['id'] != match['suggested']:
+                    continue
                 g = by_id.get(candidate['id'])
                 if g and g['id'] not in marked:
                     g['checks'].append(doc)

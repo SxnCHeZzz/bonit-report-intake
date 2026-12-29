@@ -9,7 +9,30 @@ const dialog = $('#dialog');
 const picker = $('#picker');
 const scansPage = location.pathname === '/scans';
 const completenessPage = location.pathname === '/completeness';
+const workbench = window.parent !== window ? window.parent.bonitWorkbench : null;
 const state = { inbox: [], letter: null, target: null, catalog: {}, mailStatus: '' };
+let draftForm;
+
+if (workbench) {
+  $('#workspace-nav').hidden = true;
+  document.addEventListener('click', event => {
+    const link = event.target.closest('a[href]');
+    if (!link || link.target || link.hasAttribute('download') || event.defaultPrevented ||
+        event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || link.dataset.scan) return;
+    const url = new URL(link.href);
+    if (url.origin !== location.origin || !['/', '/scans', '/completeness'].includes(url.pathname)) return;
+    event.preventDefault();
+    workbench.open(url.href);
+  });
+  dialog.addEventListener('cancel', event => {
+    if (draftForm?.saving || draftForm?.dirty && !confirm('Закрыть форму без сохранения изменений?')) event.preventDefault();
+  });
+  dialog.addEventListener('close', () => {
+    if (dialog.open) return;
+    draftForm = null;
+    workbench.draft(window, false, false);
+  });
+}
 const updater = { status: null, revision: 0 };
 const updateDialog = $('#update-dialog');
 const updateInstallPhases = new Set(['downloading', 'draining', 'backup', 'installing', 'verifying', 'rolling_back']);
@@ -81,7 +104,7 @@ async function request(path, data, { keepPage = false, ...options } = {}) {
   };
   const response = await fetch(path, config);
   if (response.status === 401 && path !== '/api/login' && !keepPage && !$('#application').hidden
-      && !updater.awaitingRestart && !updater.reloading) location.reload();
+      && !updater.awaitingRestart && !updater.reloading && !draftForm?.dirty && !draftForm?.saving) location.reload();
   const result = await response.json();
   if (!response.ok) {
     const error = new Error(result.error);
@@ -211,6 +234,7 @@ async function openLetter(id, reveal = false, preserve = false) {
     const row = await request(`/api/letters/${id}`);
     if (sequence !== letterRequest) return;
     state.letter = row;
+    if (new URLSearchParams(location.search).get('letter') === id) workbench?.title(window, row.subject || 'Письмо');
     renderLetter(preserve);
     if (reveal && workspace.classList.contains('show-letter') && !letterSplitter.offsetWidth &&
         (workspace.dataset.view === 'table' || matchMedia('(max-width: 730px)').matches)) $('#letter-title')?.focus();
@@ -362,7 +386,8 @@ function letterFiles(row, attention, expanded, preserve, tableView) {
 function renderLetter(preserve = false) {
   const row = state.letter;
   const status = state.inbox.find((item) => item.id === row.id) || {};
-  const bodyOpen = preserve && $('.mail-body')?.open;
+  const dedicatedTab = workbench && new URLSearchParams(location.search).get('letter') === row.id;
+  const bodyOpen = preserve ? $('.mail-body')?.open : dedicatedTab;
   const expanded = new Map(preserve ? [...letterPanel.querySelectorAll('details[data-archive]')]
     .map((node) => [node.dataset.archive, node.open]) : []);
   const storageIssues = row.files.filter(fileHasStorageIssue);
@@ -387,6 +412,10 @@ function renderLetter(preserve = false) {
   const tableView = workspace.dataset.view === 'table';
   const fileView = state.fileView || workspace.dataset.view;
   const subject = esc(row.subject || 'Без темы');
+  const letterUrl = '/?letter=' + encodeURIComponent(row.id);
+  const newTab = workbench
+    ? button('Открыть во вкладке', 'work-letter', 'quiet', row.id)
+    : `<a class="button quiet" href="/workspace?open=${encodeURIComponent(letterUrl)}">Открыть во вкладке</a>`;
   const sender = esc(row.sender || 'Отправитель неизвестен');
   const date = esc(displayDate(row, fullDateFormatter, true));
   const statusPill = pill(status.status_name || 'Письмо', status.status || '');
@@ -396,6 +425,7 @@ function renderLetter(preserve = false) {
   letterPanel.innerHTML = `<header class="card-header">
     ${backToLetters}
     <div class="card-top"><h2 tabindex="-1" id="letter-title" title="${subject}">${subject}</h2>${statuses}</div>
+    ${dedicatedTab ? '' : newTab}
     <p class="metadata"><span>${sender}</span>${date ? `<span>${date}</span>` : ''}</p>
     ${approvalBlock(row.approval, 'Обработал письмо')}
     ${row.last_change ? `<p class="metadata">${esc(approvalLabel(row.last_change, row.last_change.event))}</p>` : ''}
@@ -543,19 +573,38 @@ function openMatchedCompletenessRegion() {
 function formDialog(title, content, submit, afterSave) {
   $('#dialog-content').innerHTML = `<form><div class="dialog-head"><h2>${esc(title)}</h2>${button('Закрыть', 'close')}</div>${content}<p class="file-issue" role="alert" id="form-error"></p><div class="dialog-actions">${button('Отмена', 'close')}<button class="button primary" type="submit">Сохранить</button></div></form>`;
   const form = $('#dialog-content form');
+  const draft = { dirty: false, saving: false };
+  if (workbench) {
+    draftForm = draft;
+    const changed = () => {
+      draft.dirty = true;
+      workbench.draft(window, true, draft.saving);
+    };
+    form.addEventListener('input', changed);
+    form.addEventListener('change', changed);
+    form.addEventListener('click', event => {
+      if (event.target.closest('#plan-defaults, #plan-clear, #add-part, [data-remove]')) changed();
+    });
+  }
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
     const submitButton = form.querySelector('[type=submit]');
     submitButton.disabled = true;
+    draft.saving = true;
+    workbench?.draft(window, draft.dirty, true);
     let result;
     try {
       result = await submit(Object.fromEntries(new FormData(form)));
+      draft.dirty = false;
+      workbench?.draft(window, false, false, true);
       if (form.isConnected && dialog.open) dialog.close();
     } catch (error) {
       if (form.isConnected && dialog.open) form.querySelector('#form-error').textContent = error.message;
       else notice(error.message, true);
       return;
     } finally {
+      draft.saving = false;
+      if (draftForm === draft) workbench?.draft(window, draft.dirty, false);
       submitButton.disabled = false;
     }
     if (afterSave) await afterSave(result).catch((error) => notice(error.message, true));
@@ -960,7 +1009,7 @@ function renderUpdate() {
 }
 
 function reloadAfterUpdate() {
-  if (updater.reloading) return;
+  if (updater.reloading || draftForm?.dirty || draftForm?.saving) return;
   updater.reloading = true;
   if (updateDialog.open) sessionStorage.setItem('bonit-reopen-update', '1');
   location.reload();
@@ -1214,7 +1263,11 @@ const actions = {
     $('#chosen-mail-folder').textContent = path;
     actions['mail-folders-close']();
   },
-  letter: (id) => openLetter(id, true),
+  letter: (id) => {
+    const current = new URLSearchParams(location.search).get('letter');
+    if (workbench && current && current !== id) return workbench.open('/?letter=' + encodeURIComponent(id));
+    return openLetter(id, true);
+  },
   back: () => { workspace.classList.remove('show-letter'); queue.querySelector('[aria-current=true]')?.focus(); },
   'queue-view': (view) => {
     if (workspace.dataset.view === view) return;
@@ -1235,7 +1288,10 @@ const actions = {
     return showFirstVisibleLetter();
   },
   filter: (id) => { state.verifyYear=''; $('#status').value = id; renderQueue(); $(`.metric[data-id="${id}"]`)?.focus(); },
-  close: () => dialog.close(),
+  close: () => {
+    if (!draftForm?.saving && (!draftForm?.dirty || confirm('Закрыть форму без сохранения изменений?'))) dialog.close();
+  },
+  'work-letter': id => workbench?.open('/?letter=' + encodeURIComponent(id), state.letter?.subject || 'Письмо'),
   import: () => pick(true),
   upload: (id) => pick(false, id),
   'upload-folder': (id) => pick(false, id, true),
@@ -1361,7 +1417,12 @@ $('#mail-indicator').addEventListener('click', async () => {
   catch (error) { notice(error.message, true); }
 });
 for (const selector of ['#logout', '#profile-logout']) $(selector).addEventListener('click', async () => {
-  try { await request('/api/logout', {}); location.reload(); }
+  if (workbench && !workbench.canLogout()) return;
+  try {
+    await request('/api/logout', {});
+    if (workbench) workbench.logout();
+    else location.reload();
+  }
   catch (error) { notice(error.message, true); }
 });
 $('#check').addEventListener('click', async () => {
@@ -1412,7 +1473,7 @@ async function pollWorkspace() {
   clearTimeout(pollTimer);
   pollRunning = true;
   try {
-    if (updater.awaitingRestart || updater.reloading) return;
+    if (updater.awaitingRestart || updater.reloading || workbench && !workbench.visible(window)) return;
     const updates = [updateMailStatus()];
     if (!scansPage && !completenessPage) updates.push(loadInbox());
     const results = await Promise.allSettled(updates);

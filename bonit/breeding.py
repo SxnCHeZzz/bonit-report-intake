@@ -175,6 +175,8 @@ def import_book(reg, digest, entries):
         if previous:
             stats['unchanged'] = carry_forward(db, previous, version)
         reg.audit('Импорт племрегистра', str(version), stats)
+        from .scanner import refresh_selex
+        refresh_selex(reg)
     return stats
 
 
@@ -199,6 +201,8 @@ def breed(value):
     name = clean(value)
     if name in ('чпголштинская', 'крпестрголштинская'):
         return 'голштинская'
+    if name == 'айрширскаякарельскийтип':
+        return 'айрширская'
     return 'казахскаябелоголовая' if name == 'казахскаябелогол' else name
 
 
@@ -213,13 +217,20 @@ def dominant(scan):
     return ranking[0][0]
 
 
+def address_key(value):
+    text = normalized(value or '')
+    text = re.sub(r'(?<!\w)г\.\s*', 'город ', text)
+    text = re.sub(r'\bм\.\s*о\.(?=\s|,|$)', '', text)
+    return clean(text)
+
+
 def comparison(row, branch, district, main):
     # A missing value cannot establish a discrepancy.
     # Candidates are selected by exact INN and region in resolve().
     checks = {'inn': 'match'}
     for key, source, target in [('kpp', branch, kpp(row['kpp'])),
                                 ('breed', main, breed(row['breed'])),
-                                ('district', district, clean(row['address']))]:
+                                ('district', district, address_key(row['address']))]:
         if not source or not target:
             checks[key] = 'unknown'
         else:
@@ -286,7 +297,7 @@ def resolve(db, file, version, *, archived=False):
     else:
         link = db.execute('SELECT entry,evidence FROM breeding_links WHERE region=? AND nobl=? AND nhoz=?',
                           (region, *key)).fetchone()
-    district = district_name(scan)
+    district = address_key(scan.get('district')).replace('стшайговский', 'старошайговский')
     main = dominant(scan)
     for row in candidates:
         row['checks'] = comparison(row, branch, district, main)
@@ -351,4 +362,6 @@ def decide(reg, file, data):
     else:
         raise ValueError('Выберите запись из списка')
     reg.audit('Связь с племрегистром', file['id'], {'entry':entry, 'previous':result.get('linked')})
+    from .scanner import refresh_selex
+    refresh_selex(reg, region=file['region'])
     return {'ok': True}

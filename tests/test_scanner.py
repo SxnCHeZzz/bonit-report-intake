@@ -8,7 +8,7 @@ from email.message import EmailMessage
 from pathlib import Path
 from unittest.mock import patch
 
-from bonit import scanner, web_scans
+from bonit import breeding, scanner, web_scans
 from bonit.web import OperatorRegister, SCHEMA, detail
 from bonit.web_accounts import Operator
 
@@ -137,6 +137,58 @@ class ScanTests(unittest.TestCase):
         self.assertEqual(len(result['pairs']),1)
         self.assertEqual(result['pairs'][0]['status'],'Недостаточно данных')
         self.assertFalse(result['pairs'][0]['selectable'])
+
+    def test_selex_direction_uses_scan_and_year_book_without_accepting(self):
+        fid = self.add(b'farm', name='report_2025.fdb')
+        mail = self.reg.file(fid)['email_id']
+        row = (1, '12', 'Мясное скотоводство', '7707083893', '770701001',
+               'СПК «Рассвет»', 'Зольский район', 'Калмыцкая', '')
+        scan = dict(sample(), inn=row[3], kpp=row[4], district='Зольский',
+                    breedNames={'12': row[7], '43': 'Другая'})
+        scan['metrics']['milk'] = None
+        self.scan(scan)
+        self.reg.update_email(mail, '12', '2025')
+        self.assertEqual(self.reg.file(fid)['kind'], '')
+        breeding.import_book(self.reg, 'first', [row])
+        file = self.reg.file(fid)
+        self.assertEqual((file['kind'], file['direction'], file['review']),
+                         (scanner.BEEF, 'мясной', 'pending'))
+        self.assertEqual(self.listing()['files'][fid]['status'], 'ok')
+        other = (2, row[1], 'Молочное скотоводство', *row[3:])
+        breeding.import_book(self.reg, 'second', [row, other])
+        self.assertEqual(self.reg.file(fid)['kind'], '')
+        self.assertEqual(self.listing()['files'][fid]['status'], 'partial')
+        self.reg.edit(fid, scanner.DAIRY, 'молочный', '', '')
+        breeding.import_book(self.reg, 'third', [row])
+        self.assertEqual(self.reg.file(fid)['kind'], scanner.DAIRY)
+
+    def test_selex_needs_confirmed_region_and_consistent_evidence(self):
+        row = (1, '12', 'Молочное скотоводство', '7707083893', '770701001',
+               'СПК «Рассвет»', 'Зольский район', 'Калмыцкая', '')
+        breeding.import_book(self.reg, 'first', [row])
+        fid = self.add(b'farm', name='report.fdb')
+        mail = self.reg.file(fid)['email_id']
+        scan = dict(sample(), inn=row[3], kpp=row[4])
+        self.scan(scan)
+        self.assertEqual(self.reg.file(fid)['kind'], '')
+        self.reg.update_email(mail, '12', '2025')
+        with self.reg.db:
+            scanner.refresh_selex(self.reg, email_id=mail)
+        self.assertEqual(self.reg.file(fid)['kind'], scanner.DAIRY)
+        for changes in ({'region': 'Ростовская область'}, {'kpp': '770702001'}):
+            web_scans.change(self.reg, dict(action='retry', a=fid, attempt=self.listing()['files'][fid]['attempt']))
+            self.scan(dict(scan, **changes))
+            self.assertEqual(self.reg.file(fid)['kind'], '')
+
+    def test_selex_district_and_breed_aliases(self):
+        for district, address in [('Вурнарский м.о.', 'Вурнарский район'),
+                                  ('г. Казань', 'город Казань')]:
+            row = dict(kpp='770701001', breed='айрширская (карельский тип)', address=address)
+            checks = breeding.comparison(row, row['kpp'], breeding.address_key(district), 'айрширская')
+            self.assertEqual(set(checks.values()), {'match'})
+            row['address'] = 'Другой район'
+            self.assertEqual(breeding.comparison(row, row['kpp'], breeding.address_key(district),
+                                                 'айрширская')['district'], 'different')
 
     def test_owner_period_direction_and_region_boundaries(self):
         self.add(b'1')

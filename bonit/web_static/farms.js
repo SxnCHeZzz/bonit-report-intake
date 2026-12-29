@@ -388,8 +388,10 @@ function farmReport(root, year, region, {register=false}={}) {
         <select id="farms-activity" aria-label="Вид деятельности">${option('','Все направления')}${choices.map(a=>option(a,a,oldActivity)).join('')}</select>
         ${configured?farmButton('Только пропуски','gaps'):''}
         <span class="farm-version" ${register?'hidden':''}>${plan.version?'Племрегистр № '+plan.version:''}</span>
-        ${plan.version && state.catalog.admin?farmButton(configured?'Требования':'Задать требования','plan','',!configured):''}
-        ${farmButton('Скачать Excel','xlsx')}</div>
+        <div class="farm-report-actions">
+          ${plan.version && state.catalog.admin?farmButton(configured?'Требования':'Задать требования','plan','',!configured):''}
+          ${farmButton('Скачать Excel','xlsx')}
+        </div></div>
         ${!plan.version ? '<p class="farm-hint">Племрегистр пока не загружен. <a href="/scans?tab=register">Открыть сканер</a></p>' :
           !configured ? '<p class="farm-hint">За '+plan.period+' год требования не заданы. Видны поступления, пропуски пока не считаются.</p>':''}
         ${data.unknown?`<details class="farm-unknown"><summary>Без региона · ${data.unknown} строк вне расчёта</summary>Уточните регион в исходной книге. <a href="/scans?tab=register&amp;view=records&amp;year=${plan.period}">Посмотреть записи</a></details>`:''}
@@ -438,8 +440,11 @@ function farmReport(root, year, region, {register=false}={}) {
     const planned=Object.keys(data.plan.rules).length>0;
     const matches=(g,k)=>k==='all'?(register?g.records.length>0:!planned||g.required.length>0):g.status===k;
     const count=k=>k==='unlinked'?unlinked.length:groups.filter(g=>matches(g,k)).length;
-    root.querySelector('.farm-tabs').innerHTML=filters.filter(([k])=>k==='all'||k===status||((planned||k!=='unplanned') && count(k)))
+    const tabs=root.querySelector('.farm-tabs');
+    const focusedFilter=tabs.contains(document.activeElement) ? document.activeElement.dataset.key : '';
+    tabs.innerHTML=filters.filter(([k])=>k==='all'||k===status||((planned||k!=='unplanned') && count(k)))
       .map(([k,label])=>`<button aria-pressed="${k===status}" data-farm="filter" data-key="${k}">${k==='all' && planned?(gapsOnly?'С пропусками':register?'Все хозяйства':'По плану'):label} <b>${count(k)}</b></button>`).join('');
+    if(focusedFilter) tabs.querySelector('[data-key="'+CSS.escape(focusedFilter)+'"]')?.focus({preventScroll:true});
     const loose=status==='unlinked';
     $('#farms-activity').hidden=loose;
     $('#farm-view').hidden=loose;
