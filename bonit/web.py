@@ -661,9 +661,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path in ASSETS:
             name, mime = ASSETS[path]
+            frameable = name == 'index.html' and self.headers.get('Sec-Fetch-Dest') == 'iframe'
+            if name == 'index.html' and not frameable:
+                name = 'workspace.html'
             self.reply((STATIC / name).read_bytes(), mime if path == '/favicon.ico' else mime + '; charset=utf-8',
-                       frameable=path in {'/', '/completeness', '/scans'} and
-                       self.headers.get('Sec-Fetch-Dest') == 'iframe')
+                       frameable=frameable)
             return
         if path == '/api/session':
             self.json({'user': self.operator.name if self.operator else None, 'version': __version__,

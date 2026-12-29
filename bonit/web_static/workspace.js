@@ -105,12 +105,11 @@ function remove(tab) {
   else open('/');
 }
 
-function confirmClose(message, save, action) {
+function confirmClose(message, action) {
   if (confirmation.open) return;
   confirmAction = action;
   confirmation.returnValue = 'cancel';
   document.querySelector('#work-confirm-text').textContent = message;
-  document.querySelector('#work-save').hidden = !save;
   confirmation.showModal();
   confirmation.querySelector('[value=cancel]').focus();
 }
@@ -125,7 +124,7 @@ function close(tab) {
   if (tab.saving) return;
   if (!tab.dirty) return remove(tab);
   if (tab !== active) activate(tab, true);
-  confirmClose(tab.title + '. Сохранить изменения перед закрытием?', true, choice => {
+  confirmClose(tab.title + '. Сохранить изменения перед закрытием?', choice => {
     if (choice === 'discard') return remove(tab);
     tab.closeAfterSave = true;
     const form = tab.frame.contentDocument.querySelector('#dialog[open] form');
@@ -144,6 +143,9 @@ function dirtyWork() {
 
 window.bonitWorkbench = {
   open,
+  ready() {
+    document.querySelector('.workbench-bar').hidden = false;
+  },
   visible(source) {
     return active?.frame.contentWindow === source;
   },
@@ -202,18 +204,6 @@ tablist.addEventListener('keydown', event => {
   if (event.key === 'Delete') close(tab);
   else activate(tab, true);
 });
-document.querySelector('#work-exit').onclick = event => {
-  if (!dirtyWork()) return;
-  event.preventDefault();
-  if (tabs.some(tab => tab.saving)) return;
-  const href = event.currentTarget.href;
-  confirmClose('При выходе будут закрыты все рабочие вкладки.', false, choice => {
-    if (choice === 'discard') {
-      discarded = true;
-      location.assign(href);
-    }
-  });
-};
 window.addEventListener('beforeunload', event => {
   if (!discarded && dirtyWork()) {
     event.preventDefault();
@@ -221,6 +211,7 @@ window.addEventListener('beforeunload', event => {
   }
 });
 
-const requested = new URLSearchParams(location.search).get('open');
-open('/', undefined, { focus: false });
-if (requested && route(requested)) open(requested, undefined, { focus: false });
+const initial = location.pathname === '/workspace'
+  ? new URLSearchParams(location.search).get('open')
+  : location.href;
+open(route(initial) || '/', undefined, { focus: false });

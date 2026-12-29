@@ -11,7 +11,7 @@
   <script src="/workspace.js" defer></script>
 </head>
 <body class="workbench">
-  <header class="workbench-bar">
+  <header class="workbench-bar" hidden>
     <div id="work-tabs" role="tablist" aria-label="Открытые вкладки"></div>
     <details id="work-new">
       <summary aria-label="Новая вкладка" title="Новая вкладка">+</summary>
@@ -22,9 +22,6 @@
         <button type="button" data-open="/scans?tab=register">Племрегистр</button>
       </div>
     </details>
-    <a href="/" id="work-exit" aria-label="Выйти из вкладок" title="Выйти из вкладок">
-      <svg aria-hidden="true" width="17" height="17" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 4H4v12h5m-2-6h10m-4-4 4 4-4 4"/></svg>
-    </a>
   </header>
   <main id="work-frames"></main>
   <dialog id="work-confirm">
@@ -34,7 +31,7 @@
       <div class="dialog-actions">
         <button class="button quiet" value="cancel">Отмена</button>
         <button class="button secondary" value="discard">Не сохранять</button>
-        <button class="button primary" id="work-save" value="save">Сохранить</button>
+        <button class="button primary" value="save">Сохранить</button>
       </div>
     </form>
   </dialog>

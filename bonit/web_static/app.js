@@ -14,7 +14,6 @@ const state = { inbox: [], letter: null, target: null, catalog: {}, mailStatus: 
 let draftForm;
 
 if (workbench) {
-  $('#workspace-nav').hidden = true;
   document.addEventListener('click', event => {
     const link = event.target.closest('a[href]');
     if (!link || link.target || link.hasAttribute('download') || event.defaultPrevented ||
@@ -1608,6 +1607,7 @@ async function start() {
   $('#completeness-page').hidden = !completenessPage;
   $(scansPage ? '#scans-nav' : completenessPage ? '#completeness-nav' : '#inbox-nav').setAttribute('aria-current', 'page');
   $('#application').hidden = false;
+  workbench?.ready();
   void pollUpdateStatus();
   [state.catalog] = await Promise.all([request('/api/catalog'), scansPage || completenessPage ? null : loadInbox()]);
   const role = state.catalog.admin ? 'Администратор' : 'Оператор';
