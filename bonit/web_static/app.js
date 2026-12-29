@@ -1498,7 +1498,7 @@ function renderAuthMode(setup) {
   $('#auth-description').textContent = setup
     ? 'Укажите рабочую почту и пароль от 6 символов. Администратор создаёт аккаунты операторов и назначает им доступ.'
     : 'Введите свой логин и пароль Bonit.';
-  $('#auth-login-label').textContent = setup ? 'Рабочая почта администратора' : 'Логин или рабочая почта';
+  $('#auth-login-label').textContent = setup ? 'Рабочая почта администратора' : 'Логин';
   $('#auth-email').type = setup ? 'email' : 'text';
   $('#auth-email').inputMode = setup ? 'email' : 'text';
   $('#auth-password').autocomplete = setup ? 'new-password' : 'current-password';
