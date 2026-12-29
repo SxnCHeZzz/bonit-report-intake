@@ -600,6 +600,8 @@ function farmReport(root, year, region, {register=false}={}) {
       if(cmd==='columns') {allColumns=!allColumns;draw();return;}
       if(cmd==='more') limit+=80;
       if(cmd==='show' || cmd==='slot') {
+        // This draw uses the current query. A delayed search must not close the selected card.
+        clearTimeout(timer);
         active=key;
         slot=button?.dataset.material||'';
       }
